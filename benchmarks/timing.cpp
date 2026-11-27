@@ -225,7 +225,7 @@ void edit_case(Samples samples, const fs::path &dir, const Bytes &seed, Edit kin
     case Edit::many:
         for (std::size_t i = 0; i < 8192; ++i) {
             batch.overwrite(static_cast<std::int64_t>(i * 16), payload);
-            std::copy(payload.begin(), payload.end(), expected.begin() + i * 16);
+            std::copy(payload.begin(), payload.end(), expected.data() + i * 16);
         }
         break;
     case Edit::grow:

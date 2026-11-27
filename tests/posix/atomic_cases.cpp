@@ -10,9 +10,9 @@ int fault_mode = 0, probe_fd = -1;
 bool fail_flush = false;
 void mapped_test_before_access() noexcept {
     if (fault_mode == 3)
-        (void)::ftruncate(probe_fd, 0);
+        fixture::require(::ftruncate(probe_fd, 0) == 0, "truncate mapped fixture to zero");
     if (fault_mode == 4)
-        (void)::ftruncate(probe_fd, 1);
+        fixture::require(::ftruncate(probe_fd, 1) == 0, "truncate mapped fixture to one byte");
 }
 void mapped_test_after_fault() noexcept {}
 } // namespace
@@ -32,10 +32,7 @@ using fixture::Buffer;
 using fixture::require;
 Buffer read_file(const std::string &p) {
     std::ifstream file(p, std::ios::binary);
-    const std::string bytes((std::istreambuf_iterator<char>(file)), {});
-    Buffer out(bytes.size());
-    std::memcpy(out.data(), bytes.data(), bytes.size());
-    return out;
+    return fixture::read_bytes(file);
 }
 [[maybe_unused]] std::error_code diagnosed(const std::string &p, MappedFileBytes bytes, std::int64_t at,
                                            WriteFailure &f) {

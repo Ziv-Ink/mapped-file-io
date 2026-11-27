@@ -139,10 +139,10 @@ struct Tracker {
 };
 struct Throws {
     Tracker tracker;
-    bool *throw_copy;
-    Throws(int &live, bool &fail) : tracker(live), throw_copy(&fail) {}
+    bool throw_copy = true;
+    explicit Throws(int &live) : tracker(live) {}
     Throws(const Throws &o) : tracker(o.tracker), throw_copy(o.throw_copy) {
-        if (*throw_copy)
+        if (throw_copy)
             throw 123;
     }
     std::error_code operator()(MappedFileBytes) noexcept { return {}; }
@@ -254,13 +254,12 @@ void jobs() {
     }
     {
         int live = 0;
-        bool fail = true;
-        Throws capture(live, fail);
+        Throws capture(live);
         ReadBatch batch;
         batch.add(capture);
         require(batch.error() == std::errc::io_error && live == 1 && batch.requests().empty(),
                 "throwing constructor unwinds subobjects");
-        fail = false;
+        capture.throw_copy = false;
         batch.clear();
         batch.add(capture);
         require(!batch.error() && live == 2, "throwing constructor retry");
@@ -287,7 +286,8 @@ struct FD {
 Buffer contents(int fd) {
     struct stat s{};
     require(!::fstat(fd, &s), "stat fixture");
-    Buffer b(s.st_size);
+    require(s.st_size >= 0, "nonnegative fixture size");
+    Buffer b(static_cast<std::size_t>(s.st_size));
     require(::pread(fd, b.data(), b.size(), 0) == static_cast<ssize_t>(b.size()), "read fixture");
     return b;
 }
@@ -343,7 +343,7 @@ void buffers(const fs::path &dir) {
     require(!e1 && !e2 && contents(d1) == one && contents(d2) == two,
             "concurrent multi-chunk backup buffers isolated");
     one = fixture::pattern(WriteTuning::backup_copy_chunk_bytes + 3, 0, 37);
-    require(!::ftruncate(f1, one.size()) &&
+    require(!::ftruncate(f1, static_cast<off_t>(one.size())) &&
                 ::pwrite(f1, one.data(), one.size(), 0) == static_cast<ssize_t>(one.size()),
             "reset shorter source");
     require(!run(f1.value, write_one, d1.value) && contents(d1) == one && scratch(f1) == buffer_one,

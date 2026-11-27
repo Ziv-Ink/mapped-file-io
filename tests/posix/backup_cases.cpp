@@ -46,10 +46,7 @@ using fixture::Buffer;
 using fixture::require;
 Buffer read_file(const std::filesystem::path &p) {
     std::ifstream f(p, std::ios::binary);
-    std::string s((std::istreambuf_iterator<char>(f)), {});
-    Buffer b(s.size());
-    std::memcpy(b.data(), s.data(), s.size());
-    return b;
+    return fixture::read_bytes(f);
 }
 } // namespace
 int main(int argc, char **argv) {

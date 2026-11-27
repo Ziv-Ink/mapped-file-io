@@ -34,7 +34,7 @@ BOOL WINAPI mapped_io_test_move(LPCWSTR a, LPCWSTR b, DWORD flags) {
     return MoveFileExW(a, b, flags);
 }
 #include <mapped_file_io.hpp>
-#include "../atomic_support.hpp"
+#include "atomic_support.hpp"
 #include <filesystem>
 using namespace mapped_file_io;
 namespace fs = std::filesystem;
@@ -165,12 +165,7 @@ int main() {
     reads.clear();
     reads.add([](MappedFileBytes) noexcept -> std::error_code { return {}; });
     CHECK(!run("source", reads));
-    HANDLE other = CreateFileW(L"source", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, 0, nullptr);
-    CHECK(other != INVALID_HANDLE_VALUE);
-    FILE_END_OF_FILE_INFO eof{};
-    eof.EndOfFile.QuadPart = 1;
-    CHECK(SetFileInformationByHandle(other, FileEndOfFileInfo, &eof, sizeof(eof)));
-    CHECK(CloseHandle(other));
+    fs::resize_file("source", 1);
+    CHECK(fs::file_size("source") == 1);
     std::cout << "passed failure, replay, atomic, lifetime and overload checks\n";
 }

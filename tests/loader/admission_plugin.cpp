@@ -13,7 +13,7 @@ extern "C" int mapped_io_probe_fsync(int fd) {
     return ::fsync(fd);
 }
 #define EXPORT extern "C" __attribute__((visibility("default")))
-EXPORT int probe_read(int fd, std::atomic<int> *entered, std::atomic<int> *finish) {
+EXPORT int probe_read(int fd, std::atomic<int> *entered_flag, std::atomic<int> *finish_flag) {
     ReadBatch batch;
     batch.add(
         [](MappedFileBytes bytes, std::atomic<int> *entered,
@@ -29,7 +29,7 @@ EXPORT int probe_read(int fd, std::atomic<int> *entered, std::atomic<int> *finis
                 }
             return {};
         },
-        entered, finish);
+        entered_flag, finish_flag);
     return run(fd, batch).value();
 }
 EXPORT int probe_write(int fd, int backup, std::atomic<int> *entered, std::atomic<int> *finish) {
@@ -66,10 +66,10 @@ EXPORT int probe_operation(int fd, const char *path, int operation) {
         return atomic_overwrite(std::string_view(path), {&value, 1}, 0).value();
     }
 }
-EXPORT int probe_nested(int fd, const char *path, int operation, NestedOperation nested) {
+EXPORT int probe_nested(int source_fd, const char *source_path, int operation_id, NestedOperation callback) {
     ReadBatch reads;
     reads.add([](MappedFileBytes, int fd, const char *path, int operation, NestedOperation nested) noexcept
                   -> std::error_code { return {nested(fd, path, operation), std::generic_category()}; },
-              fd, path, operation, nested);
-    return run(fd, reads).value();
+              source_fd, source_path, operation_id, callback);
+    return run(source_fd, reads).value();
 }

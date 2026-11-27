@@ -682,10 +682,12 @@ public:
         acquire = dispatcher->acquire_borrowed;
         release = dispatcher->release_borrowed;
 #endif
-        if (const int error = acquire(identity.device, identity.inode, wait))
+        const auto device = static_cast<std::uint64_t>(identity.device);
+        const auto inode = static_cast<std::uint64_t>(identity.inode);
+        if (const int error = acquire(device, inode, wait))
             return {error, std::generic_category()};
-        device_ = identity.device;
-        inode_ = identity.inode;
+        device_ = device;
+        inode_ = inode;
         release_ = release;
         return {};
     }
@@ -2478,9 +2480,9 @@ template<class File>
 namespace {
 
 [[nodiscard]] constexpr std::size_t atomic_width(std::int64_t offset, std::size_t size) noexcept {
-    if (size <= 4 - (offset & 3))
+    if (size <= 4 - static_cast<std::size_t>(offset & 3))
         return 4;
-    if (size <= 8 - (offset & 7))
+    if (size <= 8 - static_cast<std::size_t>(offset & 7))
         return 8;
     return 0;
 }

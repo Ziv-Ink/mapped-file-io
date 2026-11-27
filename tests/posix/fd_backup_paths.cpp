@@ -10,10 +10,7 @@ using fixture::require;
 namespace fs = std::filesystem;
 Buffer contents(const fs::path &p) {
     std::ifstream f(p, std::ios::binary);
-    std::string s((std::istreambuf_iterator<char>(f)), {});
-    Buffer b(s.size());
-    std::memcpy(b.data(), s.data(), s.size());
-    return b;
+    return fixture::read_bytes(f);
 }
 int main(int argc, char **argv) {
     fixture::TempDirectory tmp(argc > 1 ? argv[1] : "."), backups(argc > 2 ? argv[2] : ".");

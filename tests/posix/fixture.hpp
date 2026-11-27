@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <span>
 #include <string>
 #include <string_view>
@@ -63,6 +64,12 @@ class TempDirectory {
 
 inline bool matches_bytes(std::span<const std::byte> actual, std::span<const std::byte> expected) {
     return std::ranges::equal(actual, expected);
+}
+
+inline Buffer read_bytes(std::istream &input) {
+    const std::string contents(std::istreambuf_iterator<char>(input), {});
+    const auto bytes = std::as_bytes(std::span(contents));
+    return {bytes.begin(), bytes.end()};
 }
 
 inline void write_file(const fs::path &path, const Buffer &bytes) {

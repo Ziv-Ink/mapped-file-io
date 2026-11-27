@@ -76,8 +76,9 @@ int main(int argc, char **argv) {
     if (!strncmp(mode, "nested", 6)) {
         using Operation = int (*)(int, const char *, int);
         using Nested = int (*)(int, const char *, int, Operation);
-        auto operation = (Operation)dlsym(b.handle, "probe_operation");
-        auto nested = (Nested)dlsym(a.handle, "probe_nested");
+        auto operation = reinterpret_cast<Operation>(dlsym(b.handle, "probe_operation"));
+        auto nested = reinterpret_cast<Nested>(dlsym(a.handle, "probe_nested"));
+        require(operation && nested, "resolve nested probes");
         char path[512];
         snprintf(path, sizeof(path), "%s/original", files);
         require(nested(original, path, atoi(mode + 6), operation) == EINPROGRESS,

@@ -46,10 +46,7 @@ std::error_code reference_fault(MappedFileBytes bytes, const std::shared_ptr<int
 Buffer contents(const fs::path &p) {
     std::ifstream in(p, std::ios::binary);
     require(bool(in), "reopen");
-    std::string s((std::istreambuf_iterator<char>(in)), {});
-    Buffer b(s.size());
-    std::memcpy(b.data(), s.data(), s.size());
-    return b;
+    return fixture::read_bytes(in);
 }
 void recovery_reference(const fs::path &dir) {
     auto path = dir / "reference";

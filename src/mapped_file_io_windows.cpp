@@ -231,11 +231,13 @@ WorkerPool &worker_pool() noexcept {
 template<class Work>
 void run_workers(std::size_t requested, Work work) noexcept {
     static_assert(std::is_nothrow_invocable_v<Work &, std::size_t, std::size_t>);
-    if (tuning::max_workers == 1 || requested <= 1 || in_worker_team) {
-        work(0, 1);
-        return;
+    if constexpr (tuning::max_workers > 1) {
+        if (requested > 1 && !in_worker_team) {
+            worker_pool().run(requested, work);
+            return;
+        }
     }
-    worker_pool().run(requested, work);
+    work(0, 1);
 }
 
 // Static ranges preserve submission order within each worker.
@@ -1168,7 +1170,7 @@ std::error_code publish_backup(HANDLE source, const fs::path &destination, const
     bool moved = false;
     const auto copy = [&]() -> std::error_code {
         for (std::int64_t off = 0; off < size;) {
-            const auto n = static_cast<std::size_t>(std::min<std::int64_t>(size - off, buffer.size()));
+            const auto n = std::min(static_cast<std::size_t>(size - off), buffer.size());
             auto result = transfer<false>(source, buffer.data(), n, off);
             if (!result.error)
                 result = transfer<true>(stage.value, buffer.data(), n, off);
@@ -1269,7 +1271,7 @@ void store_atomic_word(void *address, MappedFileBytes payload, std::size_t withi
     Word value = reference.load(std::memory_order_relaxed);
     std::array<std::byte, sizeof(Word)> bytes;
     std::memcpy(bytes.data(), &value, sizeof(value));
-    std::fill(bytes.begin() + original, bytes.end(), std::byte{});
+    std::ranges::fill(std::span(bytes).subspan(original), std::byte{});
     std::memcpy(bytes.data() + within, payload.data(), payload.size());
     std::memcpy(&value, bytes.data(), sizeof(value));
     reference.store(value, std::memory_order_release);
@@ -1378,7 +1380,7 @@ std::error_code execute_edits(std::string_view name, const WriteBatch &batch,
             layout.dirty / layout.pieces().size() >= tuning::minimum_bytes_per_piece ? tuning::staged_workers : 1;
         failure.stage = WriteStage::read_original;
         if (layout.dirty) {
-            Mapping source(plan.moves.empty() ? 0 : before.size);
+            Mapping source(plan.moves.empty() ? 0 : static_cast<std::size_t>(before.size));
             if (!plan.moves.empty()) {
                 // A read-only file handle also prevents mapping teardown from changing write metadata.
                 Handle reader(ReOpenFile(h, GENERIC_READ, sharing, 0));
@@ -1408,7 +1410,7 @@ std::error_code execute_edits(std::string_view name, const WriteBatch &batch,
             if (auto ec = resize_file(h, before.size, plan.size, failure)) return ec;
         }
         if (layout.dirty) {
-            Mapping destination(std::max(plan.size, before.size));
+            Mapping destination(static_cast<std::size_t>(std::max(plan.size, before.size)));
             failure.stage = WriteStage::write;
             if (auto ec = destination.open(h, true)) return ec;
             for (const auto &piece : layout.pieces())
@@ -1416,7 +1418,8 @@ std::error_code execute_edits(std::string_view name, const WriteBatch &batch,
                                           static_cast<std::int64_t>(piece.output + piece.size)});
             if (plan.size > before.size) {
                 auto zero = [&]() noexcept {
-                    std::memset(destination.bytes().data() + before.size, 0, plan.size - before.size);
+                    std::memset(destination.bytes().data() + before.size, 0,
+                                static_cast<std::size_t>(plan.size - before.size));
                 };
                 if (!guarded_mapped_access(destination.bytes(), zero)) return FileError::file_changed;
             }
@@ -1496,7 +1499,7 @@ std::error_code atomic_overwrite(
             GetSystemInfo(&info);
             const auto start = std::min(base, before.size);
             const auto mapped_offset = start - start % info.dwAllocationGranularity;
-            Mapping view(static_cast<std::size_t>(end - mapped_offset), mapped_offset);
+            Mapping view(static_cast<std::size_t>(end - mapped_offset), static_cast<std::uint64_t>(mapped_offset));
             if (auto ec = view.open(h, true)) return ec;
             auto *word = view.bytes().data() + (base - mapped_offset);
 #ifdef MAPPED_FILE_IO_TEST_ATOMIC_HOOKS
@@ -1505,7 +1508,9 @@ std::error_code atomic_overwrite(
 #endif
             record_affected(failure, {base, end});
             auto store = [&]() noexcept {
-                if (base > before.size) std::memset(view.bytes().data() + (before.size - mapped_offset), 0, base - before.size);
+                if (base > before.size)
+                    std::memset(view.bytes().data() + (before.size - mapped_offset), 0,
+                                static_cast<std::size_t>(base - before.size));
                 const auto bytes = std::span(saved).first(payload.size());
                 const auto within = static_cast<std::size_t>(offset - base);
                 const auto original = static_cast<std::size_t>(std::clamp<std::int64_t>(before.size - base, 0, width));
@@ -1518,7 +1523,7 @@ std::error_code atomic_overwrite(
                 return {error, std::generic_category()};
 #endif
             auto *first = size > before.size ? view.bytes().data() + (start - mapped_offset) : word;
-            if (!FlushViewOfFile(first, word + width - first)) return win_error();
+            if (!FlushViewOfFile(first, static_cast<SIZE_T>(word + width - first))) return win_error();
             return view.unmap();
         });
     });

@@ -45,7 +45,13 @@ void release(void *p) noexcept {
 }
 } // namespace counters
 
+#ifdef _MSC_VER
+_Use_decl_annotations_
+#endif
 void *operator new(std::size_t n) { return counters::allocate(n, alignof(std::max_align_t)); }
+#ifdef _MSC_VER
+_Use_decl_annotations_
+#endif
 void *operator new[](std::size_t n) { return ::operator new(n); }
 void *operator new(std::size_t n, std::align_val_t a) { return counters::allocate(n, static_cast<std::size_t>(a)); }
 void *operator new[](std::size_t n, std::align_val_t a) { return ::operator new(n, a); }

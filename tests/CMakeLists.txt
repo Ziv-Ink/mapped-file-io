@@ -22,6 +22,7 @@ if(WIN32)
         MAPPED_FILE_IO_TEST_ATOMIC_HOOKS
         MAPPED_FILE_IO_TEST_INTERCEPT="intercept.hpp")
     mapped_io_test(windows_faults mapped_io_windows_fault_injection windows/faults.cpp)
+    target_include_directories(mapped_io_test_windows_faults PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     if(MAPPED_FILE_IO_DISABLE_ATOMICS)
         target_compile_definitions(mapped_io_test_windows_faults PRIVATE MAPPED_FILE_IO_TEST_EXPECT_DISABLED_ATOMICS)
     else()

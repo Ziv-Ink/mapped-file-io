@@ -45,10 +45,7 @@ struct FD {
 Buffer reopen(const fs::path &p) {
     std::ifstream in(p, std::ios::binary);
     require(bool(in), "reopen fixture");
-    std::string s((std::istreambuf_iterator<char>(in)), {});
-    Buffer b(s.size());
-    std::memcpy(b.data(), s.data(), s.size());
-    return b;
+    return fixture::read_bytes(in);
 }
 bool busy(std::error_code e) {
     return e == std::errc::resource_unavailable_try_again || e == std::errc::permission_denied;
@@ -233,7 +230,7 @@ void failures(const fs::path &dir, const fs::path &backups) {
         held_through_flush = backup_flushed = ordering_checked = false;
         WriteBatch edits;
         if (test == 8 || test == 9)
-            edits.overwrite(before.size() + 10, payload);
+            edits.overwrite(static_cast<std::int64_t>(before.size()) + 10, payload);
         else
             edits.insert(3, payload);
         mode = test;

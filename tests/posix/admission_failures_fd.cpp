@@ -55,10 +55,7 @@ using fixture::Buffer;
 using fixture::require;
 Buffer read_file(const std::string &p) {
     std::ifstream f(p, std::ios::binary);
-    std::string s((std::istreambuf_iterator<char>(f)), {});
-    Buffer b(s.size());
-    std::memcpy(b.data(), s.data(), s.size());
-    return b;
+    return fixture::read_bytes(f);
 }
 std::error_code diagnosed(const std::string &p, MappedFileBytes bytes, std::int64_t at, WriteFailure &f) {
     f = {};

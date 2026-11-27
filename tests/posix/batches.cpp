@@ -8,10 +8,7 @@ using fixture::require;
 namespace fs = std::filesystem;
 Buffer reopen(const fs::path &path) {
     std::ifstream in(path, std::ios::binary);
-    std::string s((std::istreambuf_iterator<char>(in)), {});
-    Buffer b(s.size());
-    std::memcpy(b.data(), s.data(), s.size());
-    return b;
+    return fixture::read_bytes(in);
 }
 std::error_code first(MappedFileBytes b, std::byte &out) noexcept {
     if (b.empty())
