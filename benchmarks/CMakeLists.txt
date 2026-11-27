@@ -1,0 +1,43 @@
+add_executable(mapped_file_io_bench timing.cpp)
+target_link_libraries(mapped_file_io_bench PRIVATE mapped_file_io::mapped_file_io)
+
+add_executable(mapped_file_io_resources resources.cpp)
+target_link_libraries(mapped_file_io_resources PRIVATE mapped_file_io::mapped_file_io)
+if(WIN32)
+    target_link_libraries(mapped_file_io_resources PRIVATE Psapi)
+endif()
+
+# The comparison executable embeds a caller-supplied, frozen implementation.
+set(MAPPED_FILE_IO_REFERENCE_SOURCE "" CACHE FILEPATH "Frozen single-source backend for paired measurements")
+set(MAPPED_FILE_IO_REFERENCE_DISPATCHER "" CACHE STRING "Exported dispatcher name in the supplied ELF baseline")
+if(MAPPED_FILE_IO_REFERENCE_SOURCE)
+    if(NOT EXISTS "${MAPPED_FILE_IO_REFERENCE_SOURCE}")
+        message(FATAL_ERROR "The supplied comparison source does not exist")
+    endif()
+    add_executable(mapped_file_io_bench_reference timing.cpp)
+    target_compile_features(mapped_file_io_bench_reference PRIVATE cxx_std_23)
+    target_compile_definitions(mapped_file_io_bench_reference PRIVATE
+        MAPPED_FILE_IO_REFERENCE_SOURCE="${MAPPED_FILE_IO_REFERENCE_SOURCE}")
+    target_link_libraries(mapped_file_io_bench_reference PRIVATE Threads::Threads)
+    if(WIN32)
+        target_compile_options(mapped_file_io_bench_reference PRIVATE /EHsc)
+        target_link_libraries(mapped_file_io_bench_reference PRIVATE Ntdll Advapi32)
+    else()
+        target_compile_definitions(mapped_file_io_bench_reference PRIVATE _FILE_OFFSET_BITS=64)
+        target_link_libraries(mapped_file_io_bench_reference PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+    if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        if(NOT MAPPED_FILE_IO_REFERENCE_DISPATCHER)
+            message(FATAL_ERROR "Supply the exported dispatcher name for the ELF comparison source")
+        endif()
+        target_link_options(mapped_file_io_bench_reference PRIVATE
+            LINKER:--export-dynamic-symbol=${MAPPED_FILE_IO_REFERENCE_DISPATCHER})
+    endif()
+endif()
+
+foreach(target IN ITEMS mapped_file_io_bench mapped_file_io_resources mapped_file_io_bench_reference)
+    if(TARGET ${target})
+        set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON
+            CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    endif()
+endforeach()
