@@ -70,9 +70,22 @@ int main(int argc, char **argv) {
 }
 ```
 
-Callbacks must be `noexcept`, return `std::error_code`, be replay-safe and use
-signal-safe operations. Do not allocate or hold local RAII resources across mapped
-access, retain the mapped span, or call back into file I/O from the callback.
+Callbacks must be `noexcept`, return `std::error_code`, and be replay-safe.
+Use signal-safe operations apart from the read-output allocation described below.
+Keep local RAII resources out of the path a fault can jump over. Do not retain
+the mapped span or call back into file I/O from the callback.
+
+For a count-prefixed result, pass an output owner by reference. Copy and validate
+the count first. Between mapped loads you may allocate, replace, or release the
+owner's array using only ordinary memory. Finish the ownership update before
+reading the next mapped byte. Report allocation failure as an error.
+
+For example, if a fault occurs after the first of 38 entries, the owner still
+holds that array. On retry, reread the count. If it is still 38, reuse the array
+and overwrite all 38 entries starting with the first. If the count changed,
+adjust the storage and fill the new result. A zero count clears the result.
+Consume the output only after `run` succeeds.
+
 Pass owning objects by reference; by-value arguments must have trivial copy
 construction and destruction. Independent callbacks can run concurrently: use
 separate outputs, and place dependent steps inside one callback.

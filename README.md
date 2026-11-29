@@ -139,10 +139,19 @@ are not automatically merged into one pool entry or proven to share kernel locks
 
 - The POSIX pool retains descriptors and read mappings, verifies file identity, and
   uses shared/exclusive OFD locks. Each library image owns its pool and workers.
-- Mapped access stays inside a checkpoint on the accessing thread. Callbacks
-  must be replay-safe, use only signal-safe operations inside the guarded body,
-  and must not create objects requiring destruction across a possible signal jump.
-  Allocate resources outside the callback. Do not retain mapped pointers or spans.
+- Mapped access stays inside a checkpoint on the accessing thread. Callbacks must
+  be replay-safe and use signal-safe operations, with the read-output allocation
+  exception below. Keep resource owners outside any frames that a fault could skip.
+  Mapped pointers and spans are valid only for the current attempt.
+- On POSIX and Windows, a read callback may read a count, allocate the output
+  array, and fill it in a single `run`. Copy and validate the count first. Use
+  only ordinary memory while allocating the array, installing it in an owner
+  that outlives `run`, and releasing any previous array. Complete those steps
+  before accessing mapped bytes again. Return an error code if allocation fails.
+- A retry starts at the beginning of the callback. Writes to caller-owned output
+  from the previous attempt survive. Reread the count from the current view,
+  reuse or replace the storage to fit, and overwrite every entry from index zero.
+  A zero count yields an empty result. Publish the output only after `run` succeeds.
 - Recognized in-range mapping faults trigger bounded read recovery with a refreshed
   view. An ordinary write is not replayed after publication starts. A write that
   may have changed the original returns `partial_write`; `WriteFailure` retains
