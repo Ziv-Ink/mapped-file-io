@@ -102,6 +102,9 @@ The operation clears the POSIX checkpoint or leaves the Windows SEH boundary, th
 
 ## macOS backend
 
+The native macOS suite has passed. Record the tested architecture, SDK, and
+runtime before treating that result as coverage for both Apple Silicon and Intel.
+
 - Use the shared POSIX backend for device and inode identity, blocking file admission, mappings, positioned I/O, and `fsync()`. Build with Apple Clang using the public Darwin SDK, exposing Darwin declarations in the implementation with `_DARWIN_C_SOURCE`. Use public `F_OFD_SETLK` and `F_OFD_SETLKW` constants. If the SDK omits them or the running system rejects a valid OFD lock request as unsupported, return an unsupported-operation error before entering a callback or making an edit. [Apple Darwin lock declarations](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/sys/fcntl.h)
 - Use the same lazy `sigaction()` installation and per-thread recovery checkpoints as the other POSIX targets, with one library instance per process. A preexisting SIGBUS disposition gets the standalone library's protection error.
 - Darwin can report a mapped page fault as `BUS_ADRALN`. Read the saved machine exception through `ucontext_t` from `<sys/ucontext.h>`. On Apple Silicon, require exception class `0x24` (user data abort) and a translation-fault status from `0x04` through `0x07`. On Intel, require page-fault trap 14. On both, also require the fault address to be inside the current thread's registered view. Send all other cases through the ordinary unrelated-signal path.

@@ -23,8 +23,6 @@ Include [mapped_file_io.h](mapped_file_io.h) and link
   and ending the session flushes pending changes and releases the locks.
 - Use `mapped_atomic_write()` for a separate atomic overwrite.
 
-The standalone suite has been verified on Linux, Windows with MSVC, and
-Android on a Supernote Nomad. Native macOS verification is pending. See the
-[implementation plan](plan.md) for platform details and fault behavior.
-
-The original C++ library is available on the [legacy-cpp branch](https://github.com/Ziv-Ink/mapped-file-io/tree/legacy-cpp).
+The standalone suite has passed on Linux, macOS, Windows with MSVC, and
+Android on a Supernote Nomad. See the [implementation plan](plan.md) for
+platform details and fault behavior.
