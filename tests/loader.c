@@ -185,7 +185,8 @@ static void wait_for_both(unsigned *arrived)
 
 #if defined(MAPPED_FILE_IO_TEST_HOOKS)
 typedef enum {
-    NORMAL, FIRST_WINNER, SECOND_WINNER, RETRY_START, LISTENER_FAILURE, DELAYED_JOIN, DELAYED_ACCEPT
+    NORMAL, FIRST_WINNER, SECOND_WINNER, RETRY_START, LISTENER_FAILURE, DELAYED_JOIN, DELAYED_ACCEPT,
+    BIND_COLLISION
 } startup_case;
 typedef struct {
     unsigned discoveries;
@@ -205,6 +206,7 @@ static startup_probe probes[3];
 static bool winner_bound, loser_discovering;
 #if defined(__APPLE__)
 static bool client_connected;
+static bool force_bind_collision, bind_collision_seen;
 #endif
 
 static int observe_startup(mapped_test_point point, void *opaque)
@@ -242,6 +244,13 @@ static int observe_startup(mapped_test_point point, void *opaque)
     }
 #endif
     lock_gate();
+#if defined(__APPLE__)
+    if (point == TEST_DISPATCHER_BIND && force_bind_collision && probe->force_loser) {
+        bind_collision_seen = true;
+        notify_gate();
+        result = -EEXIST;
+    }
+#endif
     if (point == TEST_DISCOVER) {
         ++probe->discoveries;
         if (probe->force_loser) {
@@ -259,6 +268,11 @@ static int observe_startup(mapped_test_point point, void *opaque)
             while (!loser_discovering) {
                 wait_gate();
             }
+#if defined(__APPLE__)
+            while (force_bind_collision && !bind_collision_seen) {
+                wait_gate();
+            }
+#endif
         }
         if (probe->fail_start && probe->starts == 1) {
             result = -1;
@@ -314,6 +328,9 @@ static startup_case parse_startup_case(const char *name)
     if (strcmp(name, "delayed_accept") == 0) {
         return DELAYED_ACCEPT;
     }
+    if (strcmp(name, "bind_collision") == 0) {
+        return BIND_COLLISION;
+    }
     CHECK(strcmp(name, "host") == 0);
     return NORMAL;
 }
@@ -321,10 +338,13 @@ static startup_case parse_startup_case(const char *name)
 static void prepare_startup(const plugin_api *first, const plugin_api *second,
                             const char *path, startup_case test)
 {
-    probes[0].force_winner = test == FIRST_WINNER;
+    probes[0].force_winner = test == FIRST_WINNER || test == BIND_COLLISION;
     probes[0].force_loser = test == SECOND_WINNER;
     probes[1].force_winner = test == SECOND_WINNER;
-    probes[1].force_loser = test == FIRST_WINNER;
+    probes[1].force_loser = test == FIRST_WINNER || test == BIND_COLLISION;
+#if defined(__APPLE__)
+    force_bind_collision = test == BIND_COLLISION;
+#endif
     probes[0].fail_start = test == RETRY_START;
     probes[0].fail_listener = test == LISTENER_FAILURE;
     probes[0].delay_accept = test == DELAYED_ACCEPT;
