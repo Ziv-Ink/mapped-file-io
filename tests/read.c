@@ -9,6 +9,7 @@
 
 #include "mapped_file_io.h"
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,11 +18,13 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <winioctl.h>
 #else
-#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -29,6 +32,10 @@
 #if defined(__APPLE__)
 #include <mach/vm_page_size.h>
 #endif
+#endif
+
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+#include "test_hooks.h"
 #endif
 
 #define CHECK(condition) do { \
@@ -130,9 +137,21 @@ typedef struct {
     event finished;
     event *proceed;
     bool fault;
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+    event *before_pin;
+    event *resume_pin;
+#endif
     int status;
     thread_handle thread;
 } read_job;
+
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+#if defined(_WIN32)
+static __declspec(thread) read_job *current_read_job;
+#else
+static _Thread_local read_job *current_read_job;
+#endif
+#endif
 
 static int job_callback(const uint8_t *data, size_t size, void *opaque)
 {
@@ -167,6 +186,9 @@ static void *run_job(void *opaque)
 {
     read_job *job = opaque;
     job->caller = current_thread();
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+    current_read_job = job;
+#endif
     job->status = mapped_read(job->path, job_callback, job);
     event_set(&job->finished);
 #if defined(_WIN32)
@@ -176,12 +198,8 @@ static void *run_job(void *opaque)
 #endif
 }
 
-static void start_job(read_job *job, const char *path, size_t size, event *proceed, bool fault)
+static void start_read_thread(read_job *job)
 {
-    job->path = path;
-    job->size = size;
-    job->proceed = proceed;
-    job->fault = fault;
     event_init(&job->entered);
     event_init(&job->finished);
 #if defined(_WIN32)
@@ -190,6 +208,12 @@ static void start_job(read_job *job, const char *path, size_t size, event *proce
 #else
     CHECK(pthread_create(&job->thread, NULL, run_job, job) == 0);
 #endif
+}
+
+static void start_job(read_job *job, const char *path, size_t size, event *proceed, bool fault)
+{
+    *job = (read_job){.path = path, .size = size, .proceed = proceed, .fault = fault};
+    start_read_thread(job);
 }
 
 static void finish_job(read_job *job, int expected)
@@ -225,7 +249,9 @@ static void *run_writer(void *opaque)
 {
     write_job *job = opaque;
     const uint8_t byte = 'R';
+    CHECK(mapped_write(0, &byte, 1) == MAPPED_ERR_NO_WRITE_SESSION);
     CHECK(mapped_insert(0, &byte, 1) == MAPPED_ERR_NO_WRITE_SESSION);
+    CHECK(mapped_erase(0, 1) == MAPPED_ERR_NO_WRITE_SESSION);
     CHECK(mapped_write_end() == MAPPED_ERR_NO_WRITE_SESSION);
     event_set(&job->started);
     job->status = mapped_write_begin(job->path);
@@ -480,7 +506,7 @@ static void truncate_then_exit(int file, size_t size)
 static void test_read_contention(void) { test_contention(false); }
 static void test_write_contention(void) { test_contention(true); }
 
-static void test_recovery(void)
+static size_t mapping_page_size(void)
 {
 #if defined(_WIN32)
     SYSTEM_INFO info;
@@ -493,6 +519,12 @@ static void test_recovery(void)
     CHECK(page_size > 0);
     const size_t page = (size_t)page_size;
 #endif
+    return page;
+}
+
+static void test_recovery(void)
+{
+    const size_t page = mapping_page_size();
     char path[80];
     make_file(path, sizeof(path), 0, 3 * page);
     event start_fault, finish_old;
@@ -683,13 +715,28 @@ static void test_atomic_write(void)
     CHECK(remove(path) == 0);
 }
 
-static void test_writer_admission(void)
+static void test_writer_admission_with_alias(bool hard_link)
 {
     char path[80], alias[84], other_path[80];
     make_file(path, sizeof(path), 0, 13);
     make_file(other_path, sizeof(other_path), 1, 1);
-    const int length = snprintf(alias, sizeof(alias), "./%s", path);
+    const int length = snprintf(alias, sizeof(alias), hard_link ? "%s-ln" : "./%s", path);
     CHECK(length > 0 && (size_t)length < sizeof(alias));
+    if (hard_link) {
+#if defined(_WIN32)
+        CHECK(CreateHardLinkA(alias, path, NULL));
+#else
+        const int status = link(path, alias);
+#if defined(__ANDROID__)
+        if (status != 0 && (errno == EACCES || errno == EPERM)) {
+            CHECK(remove(other_path) == 0 && remove(path) == 0);
+            puts("The Android test host denied hard-link creation");
+            exit(77);
+        }
+#endif
+        CHECK(status == 0);
+#endif
+    }
     event proceed;
     event_init(&proceed);
     read_job active, late;
@@ -711,8 +758,14 @@ static void test_writer_admission(void)
     finish_job(&late, 37);
 
     event_destroy(&proceed);
+    if (hard_link) {
+        CHECK(remove(alias) == 0);
+    }
     CHECK(remove(other_path) == 0 && remove(path) == 0);
 }
+
+static void test_writer_admission(void) { test_writer_admission_with_alias(false); }
+static void test_hard_link_alias(void) { test_writer_admission_with_alias(true); }
 
 #if defined(MAPPED_FILE_IO_TEST_WRITE_FAULT)
 static bool inject_write_fault;
@@ -761,6 +814,39 @@ static void test_write_mapping_fault(void)
     CHECK(remove(path) == 0);
 }
 #endif
+
+static void test_write_path_changed(void)
+{
+    char path[80], replacement[80], moved[88];
+    make_file(path, sizeof(path), 0, 3);
+    make_file(replacement, sizeof(replacement), 1, 4);
+    const int length = snprintf(moved, sizeof(moved), "%s-moved", path);
+    CHECK(length > 0 && (size_t)length < sizeof(moved));
+
+    CHECK(mapped_write_begin(path) == MAPPED_OK);
+    CHECK(rename(path, moved) == 0);
+    CHECK(rename(replacement, path) == 0);
+    CHECK(mapped_write(0, (const uint8_t *)"X", 1) == MAPPED_ERR_FILE_CHANGED);
+    CHECK(mapped_write_end() == MAPPED_ERR_FILE_CHANGED);
+    check_view(moved, (const uint8_t *)"RRR", 3);
+    check_view(path, (const uint8_t *)"RRRR", 4);
+    CHECK(remove(moved) == 0);
+
+    CHECK(mapped_write_begin(path) == MAPPED_OK);
+    CHECK(mapped_insert(4, (const uint8_t *)"X", 1) == MAPPED_OK);
+    CHECK(rename(path, moved) == 0);
+    CHECK(mapped_erase(0, 1) == MAPPED_ERR_FILE_CHANGED);
+    CHECK(rename(moved, path) == 0);
+    CHECK(mapped_insert(0, (const uint8_t *)"Y", 1) == MAPPED_ERR_FILE_CHANGED);
+    CHECK(mapped_write_end() == MAPPED_ERR_FILE_CHANGED);
+    check_view(path, (const uint8_t *)"RRRRX", 5);
+
+    CHECK(mapped_write_begin(path) == MAPPED_OK);
+    CHECK(mapped_write(0, (const uint8_t *)"Y", 1) == MAPPED_OK);
+    CHECK(mapped_write_end() == MAPPED_OK);
+    check_view(path, (const uint8_t *)"YRRRX", 5);
+    CHECK(remove(path) == 0);
+}
 
 static void test_edit_scope(void)
 {
@@ -812,6 +898,8 @@ static void test_edit_scope(void)
     check_view(path, (const uint8_t *)"ZXYCB", 5);
     CHECK(remove(path) == 0 && remove(other_path) == 0);
 }
+
+#include "boundaries.h"
 
 #if !defined(_WIN32)
 static void test_blocked_signal(void)
@@ -873,6 +961,68 @@ static void test_unrelated_signal(void)
     }
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS);
+    CHECK(remove(path) == 0);
+}
+
+static int touch_unrelated_mapping(const uint8_t *data, size_t size, void *opaque)
+{
+    (void)data;
+    (void)size;
+    const uint8_t byte = *(const volatile uint8_t *)opaque;
+    (void)byte;
+    return MAPPED_OK;
+}
+
+static void test_kernel_fault_filter(bool wrong_thread)
+{
+    char path[80], outside[80];
+    const size_t page = mapping_page_size();
+    make_file(path, sizeof(path), 0, page);
+    make_file(outside, sizeof(outside), 1, page);
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        const struct rlimit limit = {0, 0};
+        CHECK(setrlimit(RLIMIT_CORE, &limit) == 0);
+        if (wrong_thread) {
+            event hold;
+            event_init(&hold);
+            read_job worker;
+            start_job(&worker, path, page, &hold, false);
+            CHECK(event_wait(&worker.entered, timeout_ms));
+            const int file = open(path, O_RDWR);
+            CHECK(file >= 0 && ftruncate(file, 0) == 0);
+            (void)touch_unrelated_mapping(NULL, 0, (void *)worker.view);
+        } else {
+            const int file = open(outside, O_RDWR);
+            CHECK(file >= 0);
+            void *mapping = mmap(NULL, page, PROT_READ, MAP_SHARED, file, 0);
+            CHECK(mapping != MAP_FAILED && ftruncate(file, 0) == 0);
+            (void)mapped_read(path, touch_unrelated_mapping, mapping);
+        }
+        _exit(1);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS);
+    CHECK(remove(outside) == 0 && remove(path) == 0);
+}
+
+static void test_outside_mapping(void) { test_kernel_fault_filter(false); }
+static void test_wrong_fault_thread(void) { test_kernel_fault_filter(true); }
+
+static void test_shrink_without_fault(void)
+{
+    char path[80];
+    const size_t page = mapping_page_size();
+    make_file(path, sizeof(path), 0, 2 * page);
+    read_job before, after;
+    start_job(&before, path, 2 * page, NULL, false);
+    finish_job(&before, 37);
+    const int file = open(path, O_RDWR);
+    CHECK(file >= 0 && ftruncate(file, (off_t)page) == 0 && close(file) == 0);
+    start_job(&after, path, 2 * page, NULL, false);
+    finish_job(&after, 37);
+    CHECK(before.view == after.view);
     CHECK(remove(path) == 0);
 }
 
@@ -939,6 +1089,10 @@ static void test_partial_write(void)
 }
 #endif
 
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+#include "read_injected.h"
+#endif
+
 int main(int argc, char **argv)
 {
 #if defined(_WIN32)
@@ -959,8 +1113,31 @@ int main(int argc, char **argv)
         {"write_edits", test_write_edits},
         {"write_atomic", test_atomic_write},
         {"write_admission", test_writer_admission},
+        {"write_hard_link", test_hard_link_alias},
         {"write_contention", test_write_contention},
         {"write_scope", test_edit_scope},
+        {"write_path_changed", test_write_path_changed},
+        {"write_atomic_publication", test_atomic_publication},
+        {"write_boundaries", test_write_boundaries},
+#if defined(_WIN32) && defined(MAPPED_FILE_IO_TEST_HOOKS)
+        {"exception_type", test_wrong_exception_type},
+        {"exception_address", test_wrong_exception_address},
+        {"exception_parameters", test_wrong_exception_parameters},
+#endif
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+        {"recovery_race", test_recovery_race},
+        {"recovery_full", test_recovery_full},
+        {"mapping_errors", test_mapping_errors},
+        {"unmap_failure", test_retired_view_unmap_failure},
+        {"eviction_order", test_eviction_order},
+        {"lock_lifetime", test_lock_lifetime},
+        {"lock_failures", test_lock_failures},
+        {"edit_failures", test_edit_failures},
+        {"atomic_fault", test_injected_atomic_fault},
+#if defined(_WIN32)
+        {"write_view_fallback", test_write_view_fallback},
+#endif
+#endif
 #if defined(MAPPED_FILE_IO_TEST_WRITE_FAULT)
         {"write_mapping_fault", test_write_mapping_fault},
 #endif
@@ -968,6 +1145,9 @@ int main(int argc, char **argv)
         {"blocked_signal", test_blocked_signal},
         {"claimed_signal", test_claimed_signal},
         {"unrelated_signal", test_unrelated_signal},
+        {"outside_mapping", test_outside_mapping},
+        {"wrong_fault_thread", test_wrong_fault_thread},
+        {"shrink_without_fault", test_shrink_without_fault},
         {"checkpoints", test_checkpoints},
         {"write_partial", test_partial_write},
 #endif

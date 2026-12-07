@@ -15,6 +15,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+#include "tests/test_hooks.h"
+#define TEST_HOOK(point, address, size) mapped_test_hook(point, address, size)
+#define TEST_FAILS(point, address, size) (TEST_HOOK(point, address, size) < 0)
+#else
+#define TEST_HOOK(point, address, size) 0
+#define TEST_FAILS(point, address, size) 0
+#endif
+
 #if defined(_WIN32)
 #include <windows.h>
 #include <wchar.h>
@@ -77,6 +86,9 @@ static bool same_file(const file_identity *left, const file_identity *right)
 static int open_windows_file(const char *path, DWORD access, DWORD flags,
                              file_handle *file, file_identity *identity)
 {
+    const bool checking_identity = access == FILE_READ_ATTRIBUTES;
+    const int open_failure = checking_identity ? MAPPED_ERR_IO : MAPPED_ERR_OPEN;
+    const int wrong_file = checking_identity ? MAPPED_ERR_FILE_CHANGED : MAPPED_ERR_OPEN;
     const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
     if (length <= 0) {
         return MAPPED_ERR_INVALID_ARGUMENT;
@@ -91,16 +103,31 @@ static int open_windows_file(const char *path, DWORD access, DWORD flags,
     }
     const DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     HANDLE opened = CreateFileW(wide, access, sharing, NULL, OPEN_EXISTING, flags, NULL);
+    const DWORD error = opened == INVALID_FILE ? GetLastError() : ERROR_SUCCESS;
     free(wide);
     if (opened == INVALID_FILE) {
-        return MAPPED_ERR_OPEN;
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ||
+            error == ERROR_DIRECTORY) {
+            return wrong_file;
+        }
+        return open_failure;
     }
     BY_HANDLE_FILE_INFORMATION info;
-    if (GetFileType(opened) != FILE_TYPE_DISK || !GetFileInformationByHandle(opened, &info) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
-        !GetFileInformationByHandleEx(opened, FileIdInfo, identity, sizeof(*identity))) {
+    if (GetFileType(opened) != FILE_TYPE_DISK) {
         close_file(opened);
-        return MAPPED_ERR_OPEN;
+        return wrong_file;
+    }
+    if (!GetFileInformationByHandle(opened, &info)) {
+        close_file(opened);
+        return open_failure;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        close_file(opened);
+        return wrong_file;
+    }
+    if (!GetFileInformationByHandleEx(opened, FileIdInfo, identity, sizeof(*identity))) {
+        close_file(opened);
+        return open_failure;
     }
     *file = opened;
     return MAPPED_OK;
@@ -125,6 +152,9 @@ static bool file_size(file_handle file, int64_t *size)
 
 static void *map_region(file_handle file, int64_t offset, size_t size, bool write)
 {
+    if (TEST_FAILS(TEST_MAP, NULL, write)) {
+        return NULL;
+    }
     HANDLE section = CreateFileMappingW(file, NULL, write ? PAGE_READWRITE : PAGE_READONLY,
                                         0, 0, NULL);
     if (!section) {
@@ -140,6 +170,9 @@ static void *map_region(file_handle file, int64_t offset, size_t size, bool writ
 static bool remove_view(const uint8_t *data, size_t size)
 {
     (void)size;
+    if (data && TEST_FAILS(TEST_UNMAP, data, size)) {
+        return false;
+    }
     return !data || UnmapViewOfFile(data);
 }
 
@@ -207,6 +240,9 @@ static bool file_size(file_handle file, int64_t *size)
 
 static void *map_region(file_handle file, int64_t offset, size_t size, bool write)
 {
+    if (TEST_FAILS(TEST_MAP, NULL, write)) {
+        return NULL;
+    }
     const int protection = write ? PROT_READ | PROT_WRITE : PROT_READ;
     void *address = mmap(NULL, size, protection, MAP_SHARED, file, (off_t)offset);
     return address == MAP_FAILED ? NULL : address;
@@ -214,6 +250,9 @@ static void *map_region(file_handle file, int64_t offset, size_t size, bool writ
 
 static bool remove_view(const uint8_t *data, size_t size)
 {
+    if (data && TEST_FAILS(TEST_UNMAP, data, size)) {
+        return false;
+    }
     return !data || munmap((void *)data, size) == 0;
 }
 
@@ -249,6 +288,12 @@ static int guarded_call(int guard, const uint8_t *data, size_t size,
         return MAPPED_ERR_MAPPING_FAULT;
     }
 }
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+int mapped_test_guarded_call(const uint8_t *data, size_t size, mapped_read_callback callback, void *args)
+{
+    return guarded_call(0, data, size, callback, args);
+}
+#endif
 #else
 typedef struct {
     sigjmp_buf jump;
@@ -491,6 +536,7 @@ static bool evict_file(file_entry *file)
 {
     file->evicting = true;
     unlock_pool();
+    (void)TEST_HOOK(TEST_EVICT_FILE, file, 0);
     const bool removed = remove_view(file->data, file->size);
     if (removed && file->file != INVALID_FILE) {
         close_file(file->file);
@@ -587,6 +633,7 @@ static int reserve_file(const file_identity *identity, file_handle *opened, file
         }
         ++entry->users;
         *result = entry;
+        (void)TEST_HOOK(TEST_RESERVE_FILE, entry, 0);
         unlock_pool();
         return MAPPED_OK;
     }
@@ -633,6 +680,7 @@ static void admit_writer(file_entry *file)
     lock_pool();
     ++file->waiting_writers;
     while (file->writing || file->active_readers != 0) {
+        (void)TEST_HOOK(TEST_WRITER_WAITING, NULL, 0);
         wait_pool(&file->changed);
     }
     --file->waiting_writers;
@@ -653,6 +701,9 @@ static void release_writer(file_entry *file)
 #if defined(_WIN32)
 static int lock_handle(file_handle handle, bool write)
 {
+    if (TEST_FAILS(TEST_LOCK, NULL, write)) {
+        return MAPPED_ERR_LOCK;
+    }
     OVERLAPPED operation = {0};
     const DWORD flags = write ? LOCKFILE_EXCLUSIVE_LOCK : 0;
     if (!LockFileEx(handle, flags, 0, MAXDWORD, MAXDWORD, &operation)) {
@@ -667,6 +718,9 @@ static int lock_handle(file_handle handle, bool write)
 
 static int unlock_handle(file_handle handle)
 {
+    if (TEST_FAILS(TEST_UNLOCK, NULL, 0)) {
+        return MAPPED_ERR_LOCK;
+    }
     OVERLAPPED operation = {0};
     return UnlockFileEx(handle, 0, MAXDWORD, MAXDWORD, &operation) ? MAPPED_OK : MAPPED_ERR_LOCK;
 }
@@ -704,7 +758,16 @@ static int change_file_lock(file_handle file, short mode)
     const int command = mode == F_UNLCK ? F_OFD_SETLK : F_OFD_SETLKW;
     int result;
     do {
-        result = fcntl(file, command, &range);
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+        const int injected = TEST_HOOK(mode == F_UNLCK ? TEST_UNLOCK : TEST_LOCK, NULL, mode);
+        if (injected < 0) {
+            result = -1;
+            errno = -injected;
+        } else
+#endif
+        {
+            result = fcntl(file, command, &range);
+        }
     } while (result < 0 && errno == EINTR);
     if (result == 0) {
         return MAPPED_OK;
@@ -878,10 +941,14 @@ static int owner_read(const char *path, mapped_read_callback callback, void *arg
             break;
         }
 
+        (void)TEST_HOOK(TEST_BEFORE_READ_PIN, NULL, 0);
         const uint8_t *data;
         size_t size;
         status = pin_view(file, lease, &data, &size);
         const bool retry = status == RETRY_AFTER_DRAIN;
+        if (retry) {
+            (void)TEST_HOOK(TEST_READ_RETRY, NULL, 0);
+        }
         if (status == MAPPED_OK) {
             const int guard = reserve_guard();
             status = guard;
@@ -951,7 +1018,8 @@ static int finish_write_view(write_session *scope)
         return MAPPED_OK;
     }
     const size_t size = (size_t)scope->expected_size;
-    const bool flushed = FlushViewOfFile(scope->write_view, size) != 0;
+    const bool flushed = !TEST_FAILS(TEST_FLUSH_VIEW, scope->write_view, size) &&
+                         FlushViewOfFile(scope->write_view, size) != 0;
     const bool unmapped = remove_view(scope->write_view, size);
     if (unmapped) {
         scope->write_view = NULL;
@@ -963,21 +1031,48 @@ static int finish_write_view(write_session *scope)
 }
 #endif
 
-static bool path_matches(const char *path, const file_identity *identity)
+static int check_write_path(const char *path, const file_identity *identity)
 {
-    file_handle observed;
     file_identity observed_identity;
 #if defined(_WIN32)
+    file_handle observed;
     const int status = open_windows_file(path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
                                          &observed, &observed_identity);
+    if (status != MAPPED_OK) {
+        return status;
+    }
+    close_file(observed);
 #else
-    const int status = open_file(path, false, &observed, &observed_identity);
+    struct stat info;
+    int result;
+    do {
+        result = stat(path, &info);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+        return errno == ENOENT || errno == ENOTDIR ? MAPPED_ERR_FILE_CHANGED : MAPPED_ERR_IO;
+    }
+    if (!S_ISREG(info.st_mode)) {
+        return MAPPED_ERR_FILE_CHANGED;
+    }
+    observed_identity = (file_identity){info.st_dev, info.st_ino};
 #endif
+    return same_file(&observed_identity, identity) ? MAPPED_OK : MAPPED_ERR_FILE_CHANGED;
+}
+
+static bool path_matches(const char *path, const file_identity *identity)
+{
+#if defined(_WIN32)
+    return check_write_path(path, identity) == MAPPED_OK;
+#else
+    file_handle observed;
+    file_identity observed_identity;
+    const int status = open_file(path, false, &observed, &observed_identity);
     if (status != MAPPED_OK) {
         return false;
     }
     close_file(observed);
     return same_file(&observed_identity, identity);
+#endif
 }
 
 /* The writer owns admission. No borrower can pin or replace this view. */
@@ -1001,13 +1096,19 @@ static int transfer_at(file_handle file, int64_t offset, uint8_t *destination,
     while (size != 0) {
         const size_t requested = size < max_transfer ? size : max_transfer;
 #if defined(_WIN32)
+        const int injected = TEST_HOOK(TEST_TRANSFER, source, requested);
+        if (injected < 0) {
+            return MAPPED_ERR_IO;
+        }
+        const size_t native_size = injected > 0 && (size_t)injected < requested
+                                   ? (size_t)injected : requested;
         const uint64_t start = (uint64_t)offset;
         OVERLAPPED operation = {0};
         operation.Offset = (DWORD)start;
         operation.OffsetHigh = (DWORD)(start >> 32);
         DWORD transferred = 0;
-        const BOOL started = source ? WriteFile(file, source, (DWORD)requested, NULL, &operation)
-                                    : ReadFile(file, destination, (DWORD)requested, NULL, &operation);
+        const BOOL started = source ? WriteFile(file, source, (DWORD)native_size, NULL, &operation)
+                                    : ReadFile(file, destination, (DWORD)native_size, NULL, &operation);
         if ((!started && GetLastError() != ERROR_IO_PENDING) ||
             !GetOverlappedResult(file, &operation, &transferred, TRUE)) {
             if (source && transferred != 0) {
@@ -1018,8 +1119,20 @@ static int transfer_at(file_handle file, int64_t offset, uint8_t *destination,
 #else
         ssize_t transferred;
         do {
-            transferred = source ? pwrite(file, source, requested, (off_t)offset)
-                                 : pread(file, destination, requested, (off_t)offset);
+            size_t native_size = requested;
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+            const int injected = TEST_HOOK(TEST_TRANSFER, source, requested);
+            if (injected < 0) {
+                transferred = -1;
+                errno = -injected;
+                continue;
+            }
+            if (injected > 0 && (size_t)injected < requested) {
+                native_size = (size_t)injected;
+            }
+#endif
+            transferred = source ? pwrite(file, source, native_size, (off_t)offset)
+                                 : pread(file, destination, native_size, (off_t)offset);
         } while (transferred < 0 && errno == EINTR);
         if (transferred < 0) {
             return MAPPED_ERR_IO;
@@ -1043,6 +1156,9 @@ static int transfer_at(file_handle file, int64_t offset, uint8_t *destination,
 
 static int resize_file(file_handle file, int64_t previous_size, int64_t size, bool *changed)
 {
+    if (TEST_FAILS(TEST_RESIZE, NULL, 0)) {
+        return MAPPED_ERR_IO;
+    }
 #if defined(_WIN32)
     LARGE_INTEGER extent;
     extent.QuadPart = size;
@@ -1071,6 +1187,9 @@ static int resize_file(file_handle file, int64_t previous_size, int64_t size, bo
 
 static int flush_file(file_handle file)
 {
+    if (TEST_FAILS(TEST_FLUSH_FILE, NULL, 0)) {
+        return MAPPED_ERR_FLUSH_FAILED;
+    }
 #if defined(_WIN32)
     return FlushFileBuffers(file) ? MAPPED_OK : MAPPED_ERR_FLUSH_FAILED;
 #else
@@ -1207,6 +1326,7 @@ typedef struct {
 static int store_atomic_word(const uint8_t *address, size_t width, void *opaque)
 {
     const atomic_edit *edit = opaque;
+    (void)TEST_HOOK(TEST_ATOMIC_STORE, address, width);
 #if defined(_WIN32)
     if (width == sizeof(LONG)) {
         volatile LONG *target = (volatile LONG *)address;
@@ -1340,6 +1460,10 @@ static int edit_locked(write_session *scope, const edit_request *edit)
     size_t atomic_word_size;
     if (!calculate_edit_extent(edit, initial_size, &final_size, &atomic_word_size)) {
         return MAPPED_ERR_INVALID_ARGUMENT;
+    }
+    const int path_status = check_write_path(scope->path, &scope->file->identity);
+    if (path_status != MAPPED_OK) {
+        return path_status;
     }
 
     if (initial_size != final_size) {
@@ -1598,9 +1722,17 @@ static DWORD WINAPI serve_dispatcher(void *context)
     const mapped_dispatcher *reply = &local_dispatcher;
     const DWORD reply_size = (DWORD)sizeof(reply);
     for (;;) {
-        if (!ConnectNamedPipe(pipe, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
-            if (!DisconnectNamedPipe(pipe) && GetLastError() != ERROR_PIPE_NOT_CONNECTED) {
+        const int wait_failure = TEST_HOOK(TEST_LISTENER_WAIT, NULL, 0);
+        const BOOL connected = wait_failure >= 0 && ConnectNamedPipe(pipe, NULL);
+        const DWORD error = wait_failure < 0 ? (DWORD)-wait_failure : GetLastError();
+        if (!connected && error != ERROR_PIPE_CONNECTED) {
+            if (error == ERROR_INVALID_HANDLE) {
                 return 0;
+            }
+            const int reset_failure = TEST_HOOK(TEST_LISTENER_RESET, NULL, 0);
+            if (reset_failure < 0 ||
+                (!DisconnectNamedPipe(pipe) && GetLastError() != ERROR_PIPE_NOT_CONNECTED)) {
+                Sleep(10);
             }
             continue;
         }
@@ -1631,6 +1763,9 @@ static const mapped_dispatcher *receive_dispatcher_pipe(HANDLE pipe, DWORD pid)
 
 static bool start_dispatcher_pipe(HANDLE pipe)
 {
+    if (TEST_FAILS(TEST_LISTENER_START, NULL, 0)) {
+        return false;
+    }
     HMODULE image;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                             (const wchar_t *)(const void *)&local_dispatcher, &image)) {
@@ -1646,6 +1781,7 @@ static bool start_dispatcher_pipe(HANDLE pipe)
 
 static const mapped_dispatcher *discover_dispatcher(void)
 {
+    (void)TEST_HOOK(TEST_DISCOVER, NULL, 0);
     wchar_t name[80];
     const DWORD pid = GetCurrentProcessId();
     if (swprintf(name, sizeof(name) / sizeof(name[0]), L"\\\\.\\pipe\\mapped-file-io-c-v1-%lu",
@@ -1795,21 +1931,24 @@ static void *serve_dispatcher(void *context)
     const int listener = (int)(intptr_t)context;
     const mapped_dispatcher *reply = &local_dispatcher;
     for (;;) {
+        const int wait_failure = TEST_HOOK(TEST_LISTENER_WAIT, NULL, 0);
 #if defined(__APPLE__)
-        const int connection = accept(listener, NULL, NULL);
+        const int connection = wait_failure < 0 ? -1 : accept(listener, NULL, NULL);
 #else
-        const int connection = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+        const int connection = wait_failure < 0 ? -1 : accept4(listener, NULL, NULL, SOCK_CLOEXEC);
 #endif
         if (connection < 0) {
-            if (errno == EINTR || errno == ECONNABORTED) {
+            const int error = wait_failure < 0 ? -wait_failure : errno;
+            if (error == EINTR || error == ECONNABORTED) {
                 continue;
             }
-            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
-                const struct timespec delay = {.tv_nsec = 10000000};
-                nanosleep(&delay, NULL);
-                continue;
+            if (error == EBADF || error == ENOTSOCK || error == EINVAL) {
+                return NULL;
             }
-            return NULL;
+            /* A failed accept must not strand the still-bound endpoint. */
+            const struct timespec delay = {.tv_nsec = 10000000};
+            nanosleep(&delay, NULL);
+            continue;
         }
 
 #if defined(__APPLE__)
@@ -1857,6 +1996,9 @@ static int dispatcher_socket(void)
 
 static bool start_dispatcher_listener(int listener)
 {
+    if (TEST_FAILS(TEST_LISTENER_START, NULL, 0)) {
+        return false;
+    }
     if (!pin_dispatcher_image() || listen(listener, SOMAXCONN) != 0) {
         return false;
     }
@@ -1897,6 +2039,7 @@ static const mapped_dispatcher *receive_dispatcher(int connection)
 
 static const mapped_dispatcher *discover_dispatcher(void)
 {
+    (void)TEST_HOOK(TEST_DISCOVER, NULL, 0);
     struct sockaddr_un address = {0};
     const socklen_t length = dispatcher_address(&address);
     if (length == 0) {

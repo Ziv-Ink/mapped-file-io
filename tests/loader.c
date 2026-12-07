@@ -8,12 +8,47 @@
 
 #include "mapped_file_io.h"
 
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+#include "test_hooks.h"
+static int (*observe_hook)(mapped_test_point, void *);
+static void *hook_state;
+
+static void set_hook(int (*observe)(mapped_test_point, void *), void *state)
+{
+    observe_hook = observe;
+    hook_state = state;
+}
+
+int mapped_test_hook(mapped_test_point point, const void *address, size_t size)
+{
+    (void)address;
+    (void)size;
+    return observe_hook ? observe_hook(point, hook_state) : 0;
+}
+#endif
+
 typedef struct {
     int (*read)(const char *, mapped_read_callback, void *);
     int (*begin)(const char *);
     int (*write)(int64_t, const uint8_t *, size_t);
+    int (*insert)(int64_t, const uint8_t *, size_t);
+    int (*erase)(int64_t, size_t);
     int (*end)(void);
+    int (*atomic_write)(const char *, int64_t, const uint8_t *, size_t);
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+    void (*hook)(int (*)(mapped_test_point, void *), void *);
+#endif
 } plugin_api;
+
+#if defined(MAPPED_IO_TEST_PLUGIN) || defined(MAPPED_IO_TEST_HOST)
+static const plugin_api own_api = {
+    mapped_read, mapped_write_begin, mapped_write, mapped_insert, mapped_erase, mapped_write_end,
+    mapped_atomic_write
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+    , set_hook
+#endif
+};
+#endif
 
 #if defined(MAPPED_IO_TEST_PLUGIN)
 #if defined(_WIN32)
@@ -23,13 +58,14 @@ __attribute__((visibility("default")))
 #endif
 const plugin_api *mapped_test_plugin_api(void)
 {
-    static const plugin_api api = {mapped_read, mapped_write_begin, mapped_write, mapped_write_end};
-    return &api;
+    return &own_api;
 }
 #else
 #include <stdio.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -60,6 +96,12 @@ static pthread_cond_t gate_changed = PTHREAD_COND_INITIALIZER;
 
 static const plugin_api *load_plugin(const char *path, module_handle *module)
 {
+#if defined(MAPPED_IO_TEST_HOST)
+    if (strcmp(path, "@host") == 0) {
+        *module = NULL;
+        return &own_api;
+    }
+#endif
     const plugin_api *(*getter)(void);
 #if defined(_WIN32)
     *module = LoadLibraryA(path);
@@ -83,6 +125,9 @@ static const plugin_api *load_plugin(const char *path, module_handle *module)
 
 static void unload_plugin(module_handle module)
 {
+    if (!module) {
+        return;
+    }
 #if defined(_WIN32)
     CHECK(FreeLibrary(module));
 #else
@@ -90,26 +135,168 @@ static void unload_plugin(module_handle module)
 #endif
 }
 
-static void wait_for_both(unsigned *arrived)
+static void lock_gate(void)
 {
 #if defined(_WIN32)
     AcquireSRWLockExclusive(&gate_mutex);
-    ++*arrived;
-    WakeAllConditionVariable(&gate_changed);
-    while (*arrived != 2) {
-        CHECK(SleepConditionVariableSRW(&gate_changed, &gate_mutex, 5000, 0));
-    }
-    ReleaseSRWLockExclusive(&gate_mutex);
 #else
     CHECK(pthread_mutex_lock(&gate_mutex) == 0);
-    ++*arrived;
+#endif
+}
+
+static void notify_gate(void)
+{
+#if defined(_WIN32)
+    WakeAllConditionVariable(&gate_changed);
+#else
     CHECK(pthread_cond_broadcast(&gate_changed) == 0);
-    while (*arrived != 2) {
-        CHECK(pthread_cond_wait(&gate_changed, &gate_mutex) == 0);
-    }
+#endif
+}
+
+static void wait_gate(void)
+{
+#if defined(_WIN32)
+    CHECK(SleepConditionVariableSRW(&gate_changed, &gate_mutex, 5000, 0));
+#else
+    CHECK(pthread_cond_wait(&gate_changed, &gate_mutex) == 0);
+#endif
+}
+
+static void unlock_gate(void)
+{
+#if defined(_WIN32)
+    ReleaseSRWLockExclusive(&gate_mutex);
+#else
     CHECK(pthread_mutex_unlock(&gate_mutex) == 0);
 #endif
 }
+
+static void wait_for_both(unsigned *arrived)
+{
+    lock_gate();
+    ++*arrived;
+    notify_gate();
+    while (*arrived != 2) {
+        wait_gate();
+    }
+    unlock_gate();
+}
+
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+typedef enum { NORMAL, FIRST_WINNER, SECOND_WINNER, RETRY_START, LISTENER_FAILURE } startup_case;
+typedef struct {
+    unsigned discoveries;
+    unsigned starts;
+    bool force_winner;
+    bool force_loser;
+    bool fail_start;
+    bool fail_listener;
+    bool listener_failed;
+    bool listener_retried;
+} startup_probe;
+
+static startup_probe probes[3];
+static bool winner_bound, loser_discovering;
+
+static int observe_startup(mapped_test_point point, void *opaque)
+{
+    startup_probe *probe = opaque;
+    int result = 0;
+    lock_gate();
+    if (point == TEST_DISCOVER) {
+        ++probe->discoveries;
+        if (probe->force_loser) {
+            while (!winner_bound) {
+                wait_gate();
+            }
+            loser_discovering = true;
+            notify_gate();
+        }
+    } else if (point == TEST_LISTENER_START) {
+        ++probe->starts;
+        if (probe->force_winner) {
+            winner_bound = true;
+            notify_gate();
+            while (!loser_discovering) {
+                wait_gate();
+            }
+        }
+        if (probe->fail_start && probe->starts == 1) {
+            result = -1;
+        }
+    } else if (point == TEST_LISTENER_WAIT && probe->fail_listener) {
+        if (!probe->listener_failed) {
+            probe->listener_failed = true;
+#if defined(_WIN32)
+            result = -ERROR_GEN_FAILURE;
+#else
+            result = -EIO;
+#endif
+        } else {
+            probe->listener_retried = true;
+            notify_gate();
+        }
+#if defined(_WIN32)
+    } else if (point == TEST_LISTENER_RESET && probe->fail_listener && !probe->listener_retried) {
+        result = -ERROR_GEN_FAILURE;
+#endif
+    }
+    unlock_gate();
+    return result;
+}
+
+static int count_read(const uint8_t *data, size_t size, void *opaque)
+{
+    CHECK(size > 0 && data[0] == 'R');
+    ++*(unsigned *)opaque;
+    return MAPPED_OK;
+}
+
+static startup_case parse_startup_case(const char *name)
+{
+    if (strcmp(name, "first_wins") == 0) {
+        return FIRST_WINNER;
+    }
+    if (strcmp(name, "second_wins") == 0) {
+        return SECOND_WINNER;
+    }
+    if (strcmp(name, "retry_start") == 0) {
+        return RETRY_START;
+    }
+    if (strcmp(name, "listener_failure") == 0) {
+        return LISTENER_FAILURE;
+    }
+    CHECK(strcmp(name, "host") == 0);
+    return NORMAL;
+}
+
+static void prepare_startup(const plugin_api *first, const plugin_api *second,
+                            const char *path, startup_case test)
+{
+    probes[0].force_winner = test == FIRST_WINNER;
+    probes[0].force_loser = test == SECOND_WINNER;
+    probes[1].force_winner = test == SECOND_WINNER;
+    probes[1].force_loser = test == FIRST_WINNER;
+    probes[0].fail_start = test == RETRY_START;
+    probes[0].fail_listener = test == LISTENER_FAILURE;
+    first->hook(observe_startup, &probes[0]);
+    second->hook(observe_startup, &probes[1]);
+    if (test == RETRY_START) {
+        unsigned calls = 0;
+        CHECK(first->read(path, count_read, &calls) == MAPPED_ERR_IO && calls == 0);
+        CHECK(first->read(path, count_read, &calls) == MAPPED_OK && calls == 1);
+    }
+    if (test == LISTENER_FAILURE) {
+        unsigned calls = 0;
+        CHECK(first->read(path, count_read, &calls) == MAPPED_OK && calls == 1);
+        lock_gate();
+        while (!probes[0].listener_retried) {
+            wait_gate();
+        }
+        unlock_gate();
+    }
+}
+#endif
 
 typedef struct {
     const plugin_api *api;
@@ -186,14 +373,14 @@ static int cause_mapping_fault(const uint8_t *data, size_t size, void *opaque)
 
 static int check_write(const uint8_t *data, size_t size, void *opaque)
 {
-    CHECK(size == *(const size_t *)opaque && data[0] == 'Z');
+    CHECK(size == *(const size_t *)opaque && data[0] == 'Z' && data[1] == 'Y');
     return MAPPED_OK;
 }
 
 int main(int argc, char **argv)
 {
-    CHECK(argc == 3);
-    module_handle modules[2];
+    CHECK(argc == 4 || argc == 5);
+    module_handle modules[3];
     const plugin_api *first = load_plugin(argv[1], &modules[0]);
     const plugin_api *second = load_plugin(argv[2], &modules[1]);
     CHECK(first->read != second->read);
@@ -205,6 +392,12 @@ int main(int argc, char **argv)
     CHECK(file != NULL && fputc('R', file) == 'R');
     CHECK(fseek(file, (long)(3 * page - 1), SEEK_SET) == 0 && fputc(0, file) == 0);
     CHECK(fclose(file) == 0);
+
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+    CHECK(argc == 5);
+    const startup_case test = parse_startup_case(argv[4]);
+    prepare_startup(first, second, path, test);
+#endif
 
     reader_job jobs[] = {{first, path, 0}, {second, path, 0}};
     worker_handle threads[2];
@@ -225,6 +418,13 @@ int main(int argc, char **argv)
 #endif
     }
     CHECK(jobs[0].address != 0 && jobs[0].address == jobs[1].address);
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+    CHECK(probes[0].discoveries == (test == RETRY_START ? 2U : 1U) && probes[1].discoveries == 1);
+    CHECK(probes[0].starts + probes[1].starts == (test == RETRY_START ? 2U : 1U));
+    if (test != NORMAL) {
+        CHECK(probes[test == SECOND_WINNER ? 1 : 0].starts == (test == RETRY_START ? 2U : 1U));
+    }
+#endif
 
 #if defined(_WIN32)
     CHECK(first->read(path, cause_mapping_fault, NULL) == MAPPED_ERR_MAPPING_FAULT);
@@ -239,17 +439,35 @@ int main(int argc, char **argv)
     const uint8_t update = 'Z';
     CHECK(first->begin(path) == MAPPED_OK);
     CHECK(second->write(0, &update, 1) == MAPPED_OK);
+    CHECK(second->insert(0, &update, 1) == MAPPED_OK);
+    CHECK(first->erase(1, 1) == MAPPED_OK);
     CHECK(second->end() == MAPPED_OK);
+    CHECK(second->atomic_write(path, 1, (const uint8_t *)"Y", 1) == MAPPED_OK);
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+    CHECK(probes[0].discoveries == (test == RETRY_START ? 2U : 1U) && probes[1].discoveries == 1);
+#endif
 
+    CHECK(first->begin(path) == MAPPED_OK);
     unload_plugin(modules[0]);
     unload_plugin(modules[1]);
+    const plugin_api *third = load_plugin(argv[3], &modules[2]);
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+    third->hook(observe_startup, &probes[2]);
+#endif
+    CHECK(third->write(0, &update, 1) == MAPPED_OK);
+    CHECK(third->end() == MAPPED_OK);
     size_t size = expected_size;
+    CHECK(third->read(path, check_write, &size) == MAPPED_OK);
+#if defined(MAPPED_FILE_IO_TEST_HOOKS)
+    CHECK(probes[2].discoveries == 1 && probes[2].starts == 0);
+#endif
     first = load_plugin(argv[1], &modules[0]);
     second = load_plugin(argv[2], &modules[1]);
     CHECK(first->read(path, check_write, &size) == MAPPED_OK);
     CHECK(second->read(path, check_write, &size) == MAPPED_OK);
     unload_plugin(modules[0]);
     unload_plugin(modules[1]);
+    unload_plugin(modules[2]);
     CHECK(remove(path) == 0);
     return 0;
 }
