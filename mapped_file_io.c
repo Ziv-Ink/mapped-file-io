@@ -1900,7 +1900,13 @@ static bool dispatcher_peer_is_local(int connection)
 #if defined(__APPLE__)
     pid_t peer;
     socklen_t size = sizeof(peer);
-    return getsockopt(connection, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) == 0 && peer == getpid();
+    const int status = getsockopt(connection, SOL_LOCAL, LOCAL_PEERPID, &peer, &size);
+    const int error = status < 0 ? errno : 0;
+    if (status != 0 || peer != getpid()) {
+        fprintf(stderr, "DISPATCH trace peer fd=%d status=%d errno=%d pid=%d expected=%d\n",
+                connection, status, error, status == 0 ? peer : -1, getpid());
+    }
+    return status == 0 && peer == getpid();
 #else
     struct ucred peer;
     socklen_t size = sizeof(peer);
@@ -2010,7 +2016,13 @@ static bool start_dispatcher_listener(int listener)
     if (TEST_FAILS(TEST_LISTENER_START, NULL, 0)) {
         return false;
     }
-    if (!pin_dispatcher_image() || listen(listener, SOMAXCONN) != 0) {
+    if (!pin_dispatcher_image()) {
+        const char *message = dlerror();
+        fprintf(stderr, "DISPATCH trace pin error %s\n", message ? message : "unknown");
+        return false;
+    }
+    if (listen(listener, SOMAXCONN) != 0) {
+        fprintf(stderr, "DISPATCH trace listen error %d\n", errno);
         return false;
     }
     /* Take the listener out of the host's process-directed signal delivery. */
@@ -2049,6 +2061,8 @@ static const mapped_dispatcher *receive_dispatcher(int connection)
             continue;
         }
         if (count <= 0) {
+            fprintf(stderr, "DISPATCH trace recv fd=%d bytes=%zd error=%d\n",
+                    connection, count, count < 0 ? errno : 0);
             return NULL;
         }
         received += (size_t)count;
@@ -2070,6 +2084,7 @@ static const mapped_dispatcher *discover_dispatcher(void)
     struct sockaddr_un address = {0};
     const socklen_t length = dispatcher_address(&address);
     if (length == 0) {
+        fprintf(stderr, "DISPATCH trace address error %d\n", errno);
         return NULL;
     }
 
@@ -2086,6 +2101,7 @@ static const mapped_dispatcher *discover_dispatcher(void)
             return result;
         }
         const int connect_error = errno;
+        fprintf(stderr, "DISPATCH trace connect error %d (%s)\n", connect_error, strerror(connect_error));
         close(connection);
         if (connect_error == EINTR || connect_error == EAGAIN) {
             continue;
@@ -2100,6 +2116,7 @@ static const mapped_dispatcher *discover_dispatcher(void)
         }
         if (bind(listener, (const struct sockaddr *)&address, length) != 0) {
             const int bind_error = errno;
+            fprintf(stderr, "DISPATCH trace bind error %d (%s)\n", bind_error, strerror(bind_error));
             close(listener);
             if (bind_error != EADDRINUSE) {
                 return NULL;
