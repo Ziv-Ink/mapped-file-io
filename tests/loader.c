@@ -184,7 +184,9 @@ static void wait_for_both(unsigned *arrived)
 }
 
 #if defined(MAPPED_FILE_IO_TEST_HOOKS)
-typedef enum { NORMAL, FIRST_WINNER, SECOND_WINNER, RETRY_START, LISTENER_FAILURE, DELAYED_JOIN } startup_case;
+typedef enum {
+    NORMAL, FIRST_WINNER, SECOND_WINNER, RETRY_START, LISTENER_FAILURE, DELAYED_JOIN, DELAYED_ACCEPT
+} startup_case;
 typedef struct {
     unsigned discoveries;
     unsigned starts;
@@ -196,25 +198,47 @@ typedef struct {
     bool listener_retried;
     bool reply_sent;
     bool delay_peer_check;
+    bool delay_accept;
 } startup_probe;
 
 static startup_probe probes[3];
 static bool winner_bound, loser_discovering;
+#if defined(__APPLE__)
+static bool client_connected;
+#endif
 
 static int observe_startup(mapped_test_point point, void *opaque)
 {
     startup_probe *probe = opaque;
     int result = 0;
 #if defined(__APPLE__)
+    bool delay = false;
+    if (point == TEST_LISTENER_WAIT && probe->delay_accept) {
+        lock_gate();
+        if (!client_connected) {
+            while (!client_connected) {
+                wait_gate();
+            }
+            delay = true;
+        }
+        unlock_gate();
+    } else if (point == TEST_DISPATCHER_CONNECTED && probes[0].delay_accept) {
+        lock_gate();
+        client_connected = true;
+        notify_gate();
+        unlock_gate();
+    }
     if (point == TEST_BEFORE_PEER_CHECK && probe->delay_peer_check) {
         lock_gate();
         while (!probes[0].reply_sent) {
             wait_gate();
         }
         unlock_gate();
-        /* Let the listener finish sending before checking its peer PID. */
-        const struct timespec delay = {.tv_nsec = 50000000};
-        nanosleep(&delay, NULL);
+        delay = true;
+    }
+    if (delay) {
+        const struct timespec pause = {.tv_nsec = 50000000};
+        nanosleep(&pause, NULL);
     }
 #endif
     lock_gate();
@@ -287,6 +311,9 @@ static startup_case parse_startup_case(const char *name)
     if (strcmp(name, "delayed_join") == 0) {
         return DELAYED_JOIN;
     }
+    if (strcmp(name, "delayed_accept") == 0) {
+        return DELAYED_ACCEPT;
+    }
     CHECK(strcmp(name, "host") == 0);
     return NORMAL;
 }
@@ -300,6 +327,7 @@ static void prepare_startup(const plugin_api *first, const plugin_api *second,
     probes[1].force_loser = test == FIRST_WINNER;
     probes[0].fail_start = test == RETRY_START;
     probes[0].fail_listener = test == LISTENER_FAILURE;
+    probes[0].delay_accept = test == DELAYED_ACCEPT;
     probes[1].delay_peer_check = test == DELAYED_JOIN;
     first->hook(observe_startup, &probes[0]);
     second->hook(observe_startup, &probes[1]);
@@ -308,7 +336,7 @@ static void prepare_startup(const plugin_api *first, const plugin_api *second,
         CHECK(first->read(path, count_read, &calls) == MAPPED_ERR_IO && calls == 0);
         CHECK(first->read(path, count_read, &calls) == MAPPED_OK && calls == 1);
     }
-    if (test == LISTENER_FAILURE || test == DELAYED_JOIN) {
+    if (test == LISTENER_FAILURE || test == DELAYED_JOIN || test == DELAYED_ACCEPT) {
         unsigned calls = 0;
         CHECK(first->read(path, count_read, &calls) == MAPPED_OK && calls == 1);
     }

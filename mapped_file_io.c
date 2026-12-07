@@ -46,6 +46,7 @@
 #include <poll.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/ucontext.h>
 #else
 #include <sys/auxv.h>
@@ -2031,11 +2032,16 @@ static const mapped_dispatcher *receive_dispatcher(int connection)
 {
     const mapped_dispatcher *result = NULL;
 #if defined(__APPLE__)
-    (void)TEST_HOOK(TEST_BEFORE_PEER_CHECK, NULL, 0);
-#endif
+    (void)TEST_HOOK(TEST_DISPATCHER_CONNECTED, NULL, 0);
+    const struct timeval timeout = {.tv_sec = 5};
+    if (setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+        return NULL;
+    }
+#else
     if (!dispatcher_peer_is_local(connection)) {
         return NULL;
     }
+#endif
     size_t received = 0;
     while (received < sizeof(result)) {
         const ssize_t count = recv(connection, (char *)&result + received, sizeof(result) - received, 0);
@@ -2047,6 +2053,14 @@ static const mapped_dispatcher *receive_dispatcher(int connection)
         }
         received += (size_t)count;
     }
+#if defined(__APPLE__)
+    /* connect can complete before accept establishes the server's peer PID.
+     * Read the reply first and authenticate the peer before using the pointer. */
+    (void)TEST_HOOK(TEST_BEFORE_PEER_CHECK, NULL, 0);
+    if (!dispatcher_peer_is_local(connection)) {
+        return NULL;
+    }
+#endif
     return result;
 }
 
