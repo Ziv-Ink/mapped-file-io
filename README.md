@@ -51,13 +51,10 @@ In the child of a multithreaded POSIX process, call the library only after
 
 ## Verification
 
-The suite includes simultaneous startup tests for two embedded copies and
-for a mix of static and shared linking. It checks that both plugins share a
-mapping, can use the same write session, recover after a mapping fault, and
-continue working after plugin reload.
+The contract suite covers concurrent reads and writes, fault recovery, cache
+eviction, write failures, and dispatcher reuse across executables and plugins.
+It has run on Linux, native Windows with MSVC, and Android on a Supernote Nomad.
 
-The dispatcher suite has passed on Linux, native Windows with MSVC, and
-Android on a Supernote Nomad. The current macOS dispatcher code and plugin
-test compiled for Apple Silicon and Intel. Native macOS runtime validation
-of the dispatcher is pending. See the [implementation plan](plan.md) for
-platform details and fault behavior.
+The [macOS tests workflow](https://github.com/Ziv-Ink/mapped-file-io/actions/workflows/macos.yml)
+runs the CTest suite on Apple Silicon and Intel when changes are pushed to
+`main`. Use **Run workflow** to start another run manually.
