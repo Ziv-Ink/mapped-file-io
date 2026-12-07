@@ -31,8 +31,12 @@ typedef enum {
  * callback on this thread. An empty file supplies NULL and zero. */
 typedef int (*mapped_read_callback)(const uint8_t *data, size_t size, void *args);
 
+/* Copies in the same process join a dispatcher on first use. Its code and
+ * state remain resident until process exit. Call outside loader callbacks
+ * and after exec when starting a child of a multithreaded process. */
+
 /* Discard callback output on a library error. On POSIX the host must leave
- * SIGBUS available to this module and keep it resident after first use. */
+ * SIGBUS available and leave the dispatcher's handler in place after use. */
 int mapped_read(const char *path, mapped_read_callback callback, void *args);
 
 /* One write session per thread. Edits apply immediately and the first error

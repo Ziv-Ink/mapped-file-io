@@ -2,7 +2,7 @@
 
 Build a standalone C library with a synchronous, path-based read callback, explicit write sessions, and a separate atomic write. Cache read-only views, allow concurrent readers of the same file, and give writers exclusive access. Use an in-process lock for callers of this library instance and a native file lock for cooperating processes.
 
-Target 64-bit Linux, Android, macOS on Apple Silicon and Intel, and native MSVC Windows. Each process links or loads one instance, which owns its pool and fault protection. The pool starts empty and opens files on demand. Callers schedule their own work. A caller blocked on file access sleeps until it can proceed and then runs the operation on the same thread. After a recognized mapped-file fault, retire the view, drain its current users, and let the next admitted read create the replacement.
+Target 64-bit Linux, Android, macOS on Apple Silicon and Intel, and native MSVC Windows. Statically embedded and dynamically linked copies join one dispatcher per process. The pool starts empty and opens files on demand. Callers schedule their own work. A caller blocked on file access sleeps until it can proceed and then runs the operation on the same thread. After a recognized mapped-file fault, retire the view, drain its current users, and let the next admitted read create the replacement.
 
 ## Public API
 
@@ -95,27 +95,31 @@ The operation clears the POSIX checkpoint or leaves the Windows SEH boundary, th
 
 ## Fault guard ownership and lifetime
 
-- Serialize lazy SIGBUS installation within the library instance. Accept the default SIGBUS disposition and, on Android, the built-in debuggerd handler from the system dynamic linker. When chaining debuggerd, preserve its signal mask and flags and let it handle unrelated faults. Leave application-installed handlers in place and return a protection error before invoking the callback. The host must leave the installed handler in place and keep a dynamically loaded instance resident for the rest of the process. [Android debuggerd signal registration](https://android.googlesource.com/platform/system/core/+/62a9f32/debuggerd/handler/debuggerd_handler.cpp)
+- On first use, each linked copy finds the dispatcher through a named Unix-domain socket on POSIX or a named pipe on Windows. The copy that claims the endpoint retains its loaded image for the life of the process. The listener shares the API address with verified peers in the same process and serves discovery only. Each copy caches the address and calls directly into the shared pool, session state, and guard on the caller's thread. Initialize outside loader callbacks and use the library after `exec` when starting a child of a multithreaded process.
+- The dispatcher serializes lazy SIGBUS installation. Accept the default SIGBUS disposition and, on Android, the built-in debuggerd handler from the system dynamic linker. When chaining debuggerd, preserve its signal mask and flags and let it handle unrelated faults. Leave application-installed handlers in place and return a protection error before invoking the callback. The host must leave the installed handler in place. [Android debuggerd signal registration](https://android.googlesource.com/platform/system/core/+/62a9f32/debuggerd/handler/debuggerd_handler.cpp)
 - Keep checkpoint registration private to this instance. Reserve one slot per active callback and publish the thread and view with signal-safe, lock-free operations only after `sigsetjmp()` establishes the checkpoint. Clear the registration on normal return and recovery. Return a protection error if SIGBUS is blocked or the registry is full.
 - On all targets, reject recursive calls before waiting for file access and keep resource ownership outside the callback's protected frame.
 - Callbacks must follow POSIX nonlocal-jump restrictions. They must leave SIGBUS settings alone, keep resources requiring cleanup outside skipped frames, and access the view only from the calling thread. Thread cancellation during an invocation is outside the initial contract.
 
 ## macOS backend
 
-The native macOS suite has passed. Record the tested architecture, SDK, and
-runtime before treating that result as coverage for both Apple Silicon and Intel.
+The native suite passed before the shared dispatcher was added. The current
+dispatcher and plugin tests compile for Apple Silicon and Intel. Repeat the
+native suite with the dispatcher and record the tested architecture, SDK, and
+runtime.
 
 - Use the shared POSIX backend for device and inode identity, blocking file admission, mappings, positioned I/O, and `fsync()`. Build with Apple Clang using the public Darwin SDK, exposing Darwin declarations in the implementation with `_DARWIN_C_SOURCE`. Use public `F_OFD_SETLK` and `F_OFD_SETLKW` constants. If the SDK omits them or the running system rejects a valid OFD lock request as unsupported, return an unsupported-operation error before entering a callback or making an edit. [Apple Darwin lock declarations](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/sys/fcntl.h)
-- Use the same lazy `sigaction()` installation and per-thread recovery checkpoints as the other POSIX targets, with one library instance per process. A preexisting SIGBUS disposition gets the standalone library's protection error.
+- Use the same lazy `sigaction()` installation and per-thread recovery checkpoints as the other POSIX targets, with one dispatcher per process. A preexisting SIGBUS disposition gets the standalone library's protection error.
 - Darwin can report a mapped page fault as `BUS_ADRALN`. Read the saved machine exception through `ucontext_t` from `<sys/ucontext.h>`. On Apple Silicon, require exception class `0x24` (user data abort) and a translation-fault status from `0x04` through `0x07`. On Intel, require page-fault trap 14. On both, also require the fault address to be inside the current thread's registered view. Send all other cases through the ordinary unrelated-signal path.
 - Build and run the standalone tests natively on Apple Silicon and Intel. Use `vm_kernel_page_size` from `<mach/vm_page_size.h>` to size the truncate-and-access fault fixture. Verify the Darwin classifier, cooperative OFD locking with a second process, and the shared drain-and-remap behavior after a real fault. Establish the oldest supported SDK and macOS runtime from native verification.
 
 ## Implementation and verification
 
-Build the standalone CMake target from `mapped_file_io.c` and `mapped_file_io.h` in C11 or later. Give the header C++ linkage guards. Link a small C consumer directly to this target on each platform.
+Build the standalone CMake target from `mapped_file_io.c` and `mapped_file_io.h` in C11 or later. The default build produces a static library. Set `BUILD_SHARED_LIBS=ON` to build a shared library. Link a small C consumer directly to this target on each platform.
 
 1. Verify that read callbacks execute once on the caller's thread. Cover empty files, aliases, and reading a file without write access when running as an unprivileged user.
 2. Verify concurrent same-file readers, writer exclusion across aliases, and independent calls for different files. With readers active, start a writer and then more readers. Verify that the writer waits for the active readers, the new readers wait while the writer is pending or active, and a group of readers can enter once the writer releases access. Verify shared and exclusive native locks against another process on each platform. Cover pool exhaustion and idle eviction.
 3. On POSIX, trigger a real mapped-file SIGBUS by truncating a file from another process. Hold a second reader in its callback across retirement and verify that a new reader waits. Let the held callback return normally and verify that its call reports view invalidation. Verify that the waiting reader builds the replacement only after the old view is unmapped and sees the new length. Also cover a second callback that faults, a writer waiting during retirement, and replacement with a full pool once the old slot becomes free.
 4. On POSIX, verify that shrinkage without a fault leaves the current view in place. On Windows, verify filtered in-page fault recovery and idle view release. Verify recovery after mapping failure or capacity exhaustion. Cover recursive entry on all targets. On POSIX, use subprocesses to test concurrent first use, an already claimed SIGBUS disposition, blocked SIGBUS, checkpoint exhaustion, and unrelated signals.
 5. Verify large overwrites, extension with a gap, insertion and deletion across move chunks, and a new read after each size change. Verify atomic-store alignment, neighboring bytes, and growth near EOF. Inject edit, flush, and finalization failures to verify the status in each case, including when cleanup also fails.
+6. Race first calls from two separate plugins in both embedded and mixed static/shared configurations. Verify a shared mapping, recovery after a mapping fault, a write session spanning calls from both plugins, and successful calls after unloading and reloading the plugin handles.
