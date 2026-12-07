@@ -2098,10 +2098,22 @@ static const mapped_dispatcher *discover_dispatcher(void)
         if (listener < 0) {
             return NULL;
         }
-        if (bind(listener, (const struct sockaddr *)&address, length) != 0) {
-            const int bind_error = errno;
+#if defined(__APPLE__)
+        const int bind_failure = TEST_HOOK(TEST_DISPATCHER_BIND, NULL, 0);
+        const int bound = bind_failure < 0 ? -1 : bind(listener, (const struct sockaddr *)&address, length);
+#else
+        const int bound = bind(listener, (const struct sockaddr *)&address, length);
+#endif
+        if (bound != 0) {
+#if defined(__APPLE__)
+            const int bind_error = bind_failure < 0 ? -bind_failure : errno;
+            /* Two binds can race after lookup and before the socket node is created. */
+            const bool already_bound = bind_error == EADDRINUSE || bind_error == EEXIST;
+#else
+            const bool already_bound = errno == EADDRINUSE;
+#endif
             close(listener);
-            if (bind_error != EADDRINUSE) {
+            if (!already_bound) {
                 return NULL;
             }
             const struct timespec delay = {.tv_nsec = 1000000};
