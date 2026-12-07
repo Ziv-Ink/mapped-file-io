@@ -66,6 +66,7 @@ const plugin_api *mapped_test_plugin_api(void)
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -183,7 +184,7 @@ static void wait_for_both(unsigned *arrived)
 }
 
 #if defined(MAPPED_FILE_IO_TEST_HOOKS)
-typedef enum { NORMAL, FIRST_WINNER, SECOND_WINNER, RETRY_START, LISTENER_FAILURE } startup_case;
+typedef enum { NORMAL, FIRST_WINNER, SECOND_WINNER, RETRY_START, LISTENER_FAILURE, DELAYED_JOIN } startup_case;
 typedef struct {
     unsigned discoveries;
     unsigned starts;
@@ -193,6 +194,8 @@ typedef struct {
     bool fail_listener;
     bool listener_failed;
     bool listener_retried;
+    bool reply_sent;
+    bool delay_peer_check;
 } startup_probe;
 
 static startup_probe probes[3];
@@ -202,6 +205,18 @@ static int observe_startup(mapped_test_point point, void *opaque)
 {
     startup_probe *probe = opaque;
     int result = 0;
+#if defined(__APPLE__)
+    if (point == TEST_BEFORE_PEER_CHECK && probe->delay_peer_check) {
+        lock_gate();
+        while (!probes[0].reply_sent) {
+            wait_gate();
+        }
+        unlock_gate();
+        /* Let the listener finish sending before checking its peer PID. */
+        const struct timespec delay = {.tv_nsec = 50000000};
+        nanosleep(&delay, NULL);
+    }
+#endif
     lock_gate();
     if (point == TEST_DISCOVER) {
         ++probe->discoveries;
@@ -240,6 +255,9 @@ static int observe_startup(mapped_test_point point, void *opaque)
     } else if (point == TEST_LISTENER_RESET && probe->fail_listener && !probe->listener_retried) {
         result = -ERROR_GEN_FAILURE;
 #endif
+    } else if (point == TEST_DISPATCHER_SENT) {
+        probe->reply_sent = true;
+        notify_gate();
     }
     unlock_gate();
     return result;
@@ -266,6 +284,9 @@ static startup_case parse_startup_case(const char *name)
     if (strcmp(name, "listener_failure") == 0) {
         return LISTENER_FAILURE;
     }
+    if (strcmp(name, "delayed_join") == 0) {
+        return DELAYED_JOIN;
+    }
     CHECK(strcmp(name, "host") == 0);
     return NORMAL;
 }
@@ -279,6 +300,7 @@ static void prepare_startup(const plugin_api *first, const plugin_api *second,
     probes[1].force_loser = test == FIRST_WINNER;
     probes[0].fail_start = test == RETRY_START;
     probes[0].fail_listener = test == LISTENER_FAILURE;
+    probes[1].delay_peer_check = test == DELAYED_JOIN;
     first->hook(observe_startup, &probes[0]);
     second->hook(observe_startup, &probes[1]);
     if (test == RETRY_START) {
@@ -286,9 +308,11 @@ static void prepare_startup(const plugin_api *first, const plugin_api *second,
         CHECK(first->read(path, count_read, &calls) == MAPPED_ERR_IO && calls == 0);
         CHECK(first->read(path, count_read, &calls) == MAPPED_OK && calls == 1);
     }
-    if (test == LISTENER_FAILURE) {
+    if (test == LISTENER_FAILURE || test == DELAYED_JOIN) {
         unsigned calls = 0;
         CHECK(first->read(path, count_read, &calls) == MAPPED_OK && calls == 1);
+    }
+    if (test == LISTENER_FAILURE) {
         lock_gate();
         while (!probes[0].listener_retried) {
             wait_gate();
@@ -323,7 +347,11 @@ static void *first_call(void *opaque)
     static unsigned ready;
     reader_job *job = opaque;
     wait_for_both(&ready);
-    CHECK(job->api->read(job->path, read_together, job) == MAPPED_OK);
+    const int status = job->api->read(job->path, read_together, job);
+    if (status != MAPPED_OK) {
+        fprintf(stderr, "joining read returned %d\n", status);
+    }
+    CHECK(status == MAPPED_OK);
 #if defined(_WIN32)
     return 0;
 #else

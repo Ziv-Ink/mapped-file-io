@@ -19,7 +19,9 @@ typedef enum {
     TEST_DISCOVER,
     TEST_LISTENER_START,
     TEST_LISTENER_WAIT,
-    TEST_LISTENER_RESET
+    TEST_LISTENER_RESET,
+    TEST_DISPATCHER_SENT,
+    TEST_BEFORE_PEER_CHECK
 } mapped_test_point;
 
 /* Zero passes through. A negative value fails the operation. For positioned

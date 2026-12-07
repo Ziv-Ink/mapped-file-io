@@ -43,6 +43,7 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/loader.h>
+#include <poll.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/ucontext.h>
@@ -1975,6 +1976,15 @@ static void *serve_dispatcher(void *context)
                 }
                 sent += (size_t)count;
             }
+#if defined(__APPLE__)
+            if (sent == sizeof(reply)) {
+                (void)TEST_HOOK(TEST_DISPATCHER_SENT, NULL, 0);
+                /* LOCAL_PEERPID requires a connected peer. Keep the socket open
+                 * until the joining copy has checked the peer and read the reply. */
+                struct pollfd peer = {.fd = connection, .events = POLLIN};
+                (void)poll(&peer, 1, 5000);
+            }
+#endif
         }
         close(connection);
     }
@@ -2020,6 +2030,9 @@ static bool start_dispatcher_listener(int listener)
 static const mapped_dispatcher *receive_dispatcher(int connection)
 {
     const mapped_dispatcher *result = NULL;
+#if defined(__APPLE__)
+    (void)TEST_HOOK(TEST_BEFORE_PEER_CHECK, NULL, 0);
+#endif
     if (!dispatcher_peer_is_local(connection)) {
         return NULL;
     }

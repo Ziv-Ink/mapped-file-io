@@ -45,7 +45,7 @@ static unsigned maps(void)
 
 int mapped_test_hook(mapped_test_point point, const void *address, size_t size)
 {
-    if (point == TEST_LISTENER_WAIT || point == TEST_LISTENER_RESET) {
+    if (point == TEST_LISTENER_WAIT || point == TEST_LISTENER_RESET || point == TEST_DISPATCHER_SENT) {
         return 0;
     }
     if (point == TEST_MAP) {
