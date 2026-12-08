@@ -28,30 +28,51 @@ typedef enum {
     MAPPED_ERR_FILE_CHANGED = -16
 } mapped_status;
 
-/* Return zero or a positive callback status. The view is borrowed for this
- * callback on this thread. An empty file supplies NULL and zero. */
 typedef int (*mapped_read_callback)(const uint8_t *data, size_t size, void *args);
 
-/* Copies in the same process join a dispatcher on first use. Its code and
- * state remain resident until process exit. Call outside loader callbacks
- * and after exec when starting a child of a multithreaded process. */
+// Copies in the same process join a dispatcher on first use. Its code and
+// state remain resident until process exit. Call outside loader callbacks
+// and after exec when starting a child of a multithreaded process.
 
-/* Discard callback output on a library error. On POSIX the host must leave
- * SIGBUS available and leave the dispatcher's handler in place after use. */
+// mapped_read calls your callback on the same thread before it returns.
+// The callback gets the file bytes and the byte count.
+// Use the byte pointer only inside the callback. An empty file gives you
+// a null pointer and a byte count of 0.
+//
+// Use args to pass extra inputs to the callback or get results back from it.
+// For example, pass &result to let the callback write to result. To pass
+// several inputs or results, put them in a struct and pass its address.
+// mapped_read gives the callback the same pointer as its third argument.
+// Inside the callback, assign args to a pointer of the original type
+// before using it. Keep the variable or struct alive until mapped_read
+// returns. Pass nullptr if the callback needs no extra inputs or outputs.
+//
+// Return 0 from the callback for success, or a positive code of your own.
+// If mapped_read returns a negative error, discard the callback's output.
+// On POSIX, keep SIGBUS unblocked on the calling thread and leave the
+// library's SIGBUS handler installed.
 int mapped_read(const char *path, mapped_read_callback callback, void *args);
 
-/* One write session per thread. Edits apply immediately and the first error
- * stops further edits. End every successful begin on the same thread to flush
- * changes and release the locks, including after an edit error. A nonempty
- * edit returns MAPPED_ERR_FILE_CHANGED before modifying bytes if the path no
- * longer names the opened file. Earlier edits still apply to that file. */
+// Call mapped_write_begin before editing. Each thread can have one session.
+// All offsets and sizes are in bytes. Use mapped_write to overwrite,
+// mapped_insert to add bytes, or mapped_erase to remove them.
+//
+// Each edit changes the file right away. After the first error, later edits
+// return that error. If the path now points to a different file or is gone,
+// a nonempty edit returns MAPPED_ERR_FILE_CHANGED before writing.
+//
+// If begin succeeds, always call mapped_write_end on the same thread,
+// even if an edit failed. It flushes the changes and releases the locks.
 int mapped_write_begin(const char *path);
 int mapped_write(int64_t offset, const uint8_t *data, size_t size);
 int mapped_insert(int64_t offset, const uint8_t *data, size_t size);
 int mapped_erase(int64_t offset, size_t size);
 int mapped_write_end(void);
 
-/* A separate, individually flushed operation with the same pre-edit check. */
+// Use mapped_atomic_write for a single edit outside a write session.
+// The bytes must fit inside one aligned 4-byte or 8-byte word.
+// It checks the path before writing and flushes the change before returning
+// success. Near the end of the file, it can extend the file to fit that word.
 int mapped_atomic_write(const char *path, int64_t offset, const uint8_t *data, size_t size);
 
 #ifdef __cplusplus

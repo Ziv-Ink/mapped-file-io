@@ -60,7 +60,7 @@ enum { cache_size = 10, checkpoint_count = 32 };
 
 typedef struct write_session write_session;
 
-/* Native file, mapping, and synchronization primitives */
+// Native file, mapping, and synchronization primitives
 
 #if defined(_WIN32)
 typedef HANDLE file_handle;
@@ -260,7 +260,7 @@ static bool remove_view(const uint8_t *data, size_t size)
 
 #endif
 
-/* Mapped-memory fault protection */
+// Mapped-memory fault protection
 
 #if defined(_WIN32)
 static int exception_filter(const EXCEPTION_POINTERS *exception, const uint8_t *data, size_t size)
@@ -316,8 +316,8 @@ static bool protection_installed;
 typedef void (*crash_handler)(int, siginfo_t *, void *);
 static _Atomic(crash_handler) android_crash_handler;
 
-/* Android's debuggerd handler lives in the system ELF interpreter, which
- * Bionic may not report through dladdr(). Application handlers are separate. */
+// Android's debuggerd handler lives in the system ELF interpreter, which
+// Bionic may not report through dladdr(). Application handlers are separate.
 static bool android_system_handler(const struct sigaction *action)
 {
     if (action->sa_handler == SIG_IGN || (action->sa_flags & SA_SIGINFO) == 0 ||
@@ -484,7 +484,7 @@ static int guarded_call(int guard, const uint8_t *data, size_t size,
 }
 #endif
 
-/* Mapping pool and file admission */
+// Mapping pool and file admission
 
 static int make_view(file_handle file, const uint8_t **data, size_t *size)
 {
@@ -530,10 +530,10 @@ typedef struct {
 
 static file_entry files[cache_size];
 static uint64_t use_clock;
-/* Negative records a failed initialization. Successful conditions remain live. */
+// Negative records a failed initialization. Successful conditions remain live.
 static int pool_ready;
 
-/* Called with the pool mutex held and returns with it held. */
+// Called with the pool mutex held and returns with it held.
 static bool evict_file(file_entry *file)
 {
     file->evicting = true;
@@ -698,7 +698,7 @@ static void release_writer(file_entry *file)
     unlock_pool();
 }
 
-/* Native file locks */
+// Native file locks
 
 #if defined(_WIN32)
 static int lock_handle(file_handle handle, bool write)
@@ -829,7 +829,7 @@ static int unlock_read(file_entry *file, file_handle lease)
 }
 #endif
 
-/* Read views and recovery */
+// Read views and recovery
 
 enum { RETRY_AFTER_DRAIN = 1 };
 
@@ -976,7 +976,7 @@ static int owner_read(const char *path, mapped_read_callback callback, void *arg
     return status;
 }
 
-/* Write operations */
+// Write operations
 
 typedef enum { OVERWRITE, INSERT, ERASE, ATOMIC_WRITE } edit_kind;
 
@@ -1077,7 +1077,7 @@ static bool path_matches(const char *path, const file_identity *identity)
 #endif
 }
 
-/* The writer owns admission. No borrower can pin or replace this view. */
+// The writer owns admission. No borrower can pin or replace this view.
 static int discard_read_view(file_entry *file)
 {
     if (!remove_view(file->data, file->size)) {
@@ -1519,11 +1519,11 @@ static bool valid_edit(const edit_request *edit)
            (edit->kind == ERASE || edit->data || edit->size == 0);
 }
 
-/* Write session lifetime */
+// Write session lifetime
 
 static int close_edit(write_session *scope)
 {
-    /* Keep writer admission until the native lock and handle are released. */
+    // Keep writer admission until the native lock and handle are released.
 #if defined(_WIN32)
     const int status = unlock_handle(scope->handle);
 #else
@@ -1693,7 +1693,7 @@ static int owner_write_end(void)
     return status;
 }
 
-/* Process-wide dispatcher and first-use discovery */
+// Process-wide dispatcher and first-use discovery
 
 typedef struct {
     int (*read)(const char *, mapped_read_callback, void *);
@@ -1705,8 +1705,8 @@ typedef struct {
     int (*atomic_write)(const char *, int64_t, const uint8_t *, size_t);
 } mapped_dispatcher;
 
-/* The endpoint name identifies this table layout. Each image has a table,
- * but only the image that owns the endpoint serves its table and runs I/O. */
+// The endpoint name identifies this table layout. Each image has a table,
+// but only the image that owns the endpoint serves its table and runs I/O.
 static const mapped_dispatcher local_dispatcher = {
     owner_read, owner_write_begin, owner_write, owner_insert, owner_erase,
     owner_write_end, owner_atomic_write
@@ -1742,8 +1742,8 @@ static DWORD WINAPI serve_dispatcher(void *context)
         DWORD written;
         if (GetNamedPipeClientProcessId(pipe, &peer) && peer == pid &&
             WriteFile(pipe, &reply, reply_size, &written, NULL) && written == reply_size) {
-            /* DisconnectNamedPipe discards unread bytes. A joining copy reads
-             * immediately, and the pipe cannot wait on a foreign process. */
+            // DisconnectNamedPipe discards unread bytes. A joining copy reads
+            // immediately, and the pipe cannot wait on a foreign process.
             FlushFileBuffers(pipe);
         }
         DisconnectNamedPipe(pipe);
@@ -1924,7 +1924,7 @@ static bool pin_dispatcher_image(void)
         return true;
     }
 #endif
-    /* Keep this loader reference for the lifetime of the process. */
+    // Keep this loader reference for the lifetime of the process.
     return dlopen(image.dli_fname, RTLD_NOW | RTLD_NOLOAD) != NULL;
 }
 
@@ -1947,7 +1947,7 @@ static void *serve_dispatcher(void *context)
             if (error == EBADF || error == ENOTSOCK || error == EINVAL) {
                 return NULL;
             }
-            /* A failed accept must not strand the still-bound endpoint. */
+            // A failed accept must not strand the still-bound endpoint.
             const struct timespec delay = {.tv_nsec = 10000000};
             nanosleep(&delay, NULL);
             continue;
@@ -1980,8 +1980,8 @@ static void *serve_dispatcher(void *context)
 #if defined(__APPLE__)
             if (sent == sizeof(reply)) {
                 (void)TEST_HOOK(TEST_DISPATCHER_SENT, NULL, 0);
-                /* LOCAL_PEERPID requires a connected peer. Keep the socket open
-                 * until the joining copy has checked the peer and read the reply. */
+                // LOCAL_PEERPID requires a connected peer. Keep the socket open
+                // until the joining copy has checked the peer and read the reply.
                 struct pollfd peer = {.fd = connection, .events = POLLIN};
                 (void)poll(&peer, 1, 5000);
             }
@@ -2013,7 +2013,7 @@ static bool start_dispatcher_listener(int listener)
     if (!pin_dispatcher_image() || listen(listener, SOMAXCONN) != 0) {
         return false;
     }
-    /* Take the listener out of the host's process-directed signal delivery. */
+    // Take the listener out of the host's process-directed signal delivery.
     sigset_t mask, previous;
     if (sigfillset(&mask) != 0 || pthread_sigmask(SIG_BLOCK, &mask, &previous) != 0) {
         return false;
@@ -2054,8 +2054,8 @@ static const mapped_dispatcher *receive_dispatcher(int connection)
         received += (size_t)count;
     }
 #if defined(__APPLE__)
-    /* connect can complete before accept establishes the server's peer PID.
-     * Read the reply first and authenticate the peer before using the pointer. */
+    // connect can complete before accept establishes the server's peer PID.
+    // Read the reply first and authenticate the peer before using the pointer.
     (void)TEST_HOOK(TEST_BEFORE_PEER_CHECK, NULL, 0);
     if (!dispatcher_peer_is_local(connection)) {
         return NULL;
@@ -2073,8 +2073,8 @@ static const mapped_dispatcher *discover_dispatcher(void)
         return NULL;
     }
 
-    /* bind elects one owner. Retry only during the interval between bind and
-     * listen, when the address exists but connections are still refused. */
+    // bind elects one owner. Retry only during the interval between bind and
+    // listen, when the address exists but connections are still refused.
     for (unsigned attempt = 0; attempt < dispatcher_start_attempts; ++attempt) {
         const int connection = dispatcher_socket();
         if (connection < 0) {
@@ -2107,7 +2107,7 @@ static const mapped_dispatcher *discover_dispatcher(void)
         if (bound != 0) {
 #if defined(__APPLE__)
             const int bind_error = bind_failure < 0 ? -bind_failure : errno;
-            /* Two binds can race after lookup and before the socket node is created. */
+            // Two binds can race after lookup and before the socket node is created.
             const bool already_bound = bind_error == EADDRINUSE || bind_error == EEXIST;
 #else
             const bool already_bound = errno == EADDRINUSE;
@@ -2153,7 +2153,7 @@ static const mapped_dispatcher *get_dispatcher(void)
 }
 #endif
 
-/* Public API */
+// Public API
 
 int mapped_read(const char *path, mapped_read_callback callback, void *args)
 {
