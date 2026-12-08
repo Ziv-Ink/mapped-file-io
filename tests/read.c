@@ -8,6 +8,7 @@
 #endif
 
 #include "mapped_file_io.h"
+#include "read_scope.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -141,7 +142,7 @@ typedef struct {
     event *before_pin;
     event *resume_pin;
 #endif
-    int status;
+    mapped_status status;
     thread_handle thread;
 } read_job;
 
@@ -153,9 +154,8 @@ static _Thread_local read_job *current_read_job;
 #endif
 #endif
 
-static int job_callback(const uint8_t *data, size_t size, void *opaque)
+static void inspect_job(const uint8_t *data, size_t size, read_job *job)
 {
-    read_job *job = opaque;
     CHECK(same_thread(current_thread(), job->caller));
     CHECK(size == job->size);
     CHECK(size == 0 ? data == NULL : data[0] == 'R');
@@ -175,7 +175,6 @@ static int job_callback(const uint8_t *data, size_t size, void *opaque)
 #endif
         CHECK(false);
     }
-    return 37;
 }
 
 #if defined(_WIN32)
@@ -189,7 +188,9 @@ static void *run_job(void *opaque)
 #if defined(MAPPED_FILE_IO_TEST_HOOKS)
     current_read_job = job;
 #endif
-    job->status = mapped_read(job->path, job_callback, job);
+    TEST_READ_SCOPE(job->path, job->status, {
+        inspect_job(mapped_data, mapped_size, job);
+    });
     event_set(&job->finished);
 #if defined(_WIN32)
     return 0;
@@ -310,23 +311,14 @@ static void make_file(char *path, size_t path_size, unsigned index, size_t size)
     CHECK(fclose(file) == 0);
 }
 
-static int count_read(const uint8_t *data, size_t size, void *opaque)
+static mapped_status count_read(const char *path, int *calls)
 {
-    int *calls = opaque;
-    ++*calls;
-    CHECK(size == 0 ? data == NULL : data[0] == 'R');
-    return 37;
-}
-
-static int recursive_read(const uint8_t *data, size_t size, void *opaque)
-{
-    (void)data;
-    (void)size;
-    int calls = 0;
-    CHECK(mapped_read(opaque, count_read, &calls) == MAPPED_ERR_REENTRANT);
-    CHECK(mapped_write_begin(opaque) == MAPPED_ERR_REENTRANT);
-    CHECK(calls == 0);
-    return MAPPED_OK;
+    mapped_status status;
+    TEST_READ_SCOPE(path, status, {
+        ++*calls;
+        CHECK(mapped_size == 0 ? mapped_data == NULL : mapped_data[0] == 'R');
+    });
+    return status;
 }
 
 static void test_basic(void)
@@ -334,12 +326,19 @@ static void test_basic(void)
     char path[80];
     make_file(path, sizeof(path), 0, 0);
     int calls = 0;
-    CHECK(mapped_read(path, count_read, &calls) == 37);
+    CHECK(count_read(path, &calls) == MAPPED_OK);
     CHECK(calls == 1);
-    CHECK(mapped_read(path, recursive_read, path) == MAPPED_OK);
-    CHECK(mapped_read(".", count_read, &calls) == MAPPED_ERR_OPEN);
-    CHECK(mapped_read("", count_read, &calls) == MAPPED_ERR_INVALID_ARGUMENT);
-    CHECK(mapped_read(path, NULL, &calls) == MAPPED_ERR_INVALID_ARGUMENT);
+    mapped_status status;
+    TEST_READ_SCOPE(path, status, {
+        CHECK(count_read(path, &calls) == MAPPED_ERR_REENTRANT);
+        CHECK(mapped_write_begin(path) == MAPPED_ERR_REENTRANT);
+        CHECK(mapped_atomic_write(path, 0, (const uint8_t *)"X", 1) == MAPPED_ERR_REENTRANT);
+        break;
+    });
+    CHECK(status == MAPPED_OK);
+    CHECK(count_read(".", &calls) == MAPPED_ERR_OPEN);
+    CHECK(count_read("", &calls) == MAPPED_ERR_INVALID_ARGUMENT);
+    CHECK(count_read(NULL, &calls) == MAPPED_ERR_INVALID_ARGUMENT);
     CHECK(calls == 1);
     CHECK(remove(path) == 0);
 
@@ -359,8 +358,8 @@ static void test_basic(void)
     CHECK(event_wait(&alias_job.entered, timeout_ms));
     CHECK(job.view == alias_job.view);
     event_set(&proceed);
-    finish_job(&job, 37);
-    finish_job(&alias_job, 37);
+    finish_job(&job, MAPPED_OK);
+    finish_job(&alias_job, MAPPED_OK);
     event_destroy(&proceed);
     CHECK(remove(path) == 0);
 }
@@ -417,12 +416,12 @@ static void test_contention(bool writing)
         CHECK(!event_wait(&reader.entered, quiet_ms));
     }
     int calls = 0;
-    CHECK(mapped_read(other_path, count_read, &calls) == 37 && calls == 1);
+    CHECK(count_read(other_path, &calls) == MAPPED_OK && calls == 1);
     event_set(&release);
     if (writing) {
         finish_writer(&writer);
     } else {
-        finish_job(&reader, 37);
+        finish_job(&reader, MAPPED_OK);
     }
     CHECK(WaitForSingleObject(process.hProcess, timeout_ms) == WAIT_OBJECT_0);
     DWORD child_status;
@@ -477,12 +476,12 @@ static void test_contention(bool writing)
         CHECK(!event_wait(&reader.entered, quiet_ms));
     }
     int calls = 0;
-    CHECK(mapped_read(other_path, count_read, &calls) == 37 && calls == 1);
+    CHECK(count_read(other_path, &calls) == MAPPED_OK && calls == 1);
     CHECK(write(release[1], "R", 1) == 1);
     if (writing) {
         finish_writer(&writer);
     } else {
-        finish_job(&reader, 37);
+        finish_job(&reader, MAPPED_OK);
     }
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -551,7 +550,7 @@ static void test_recovery(void)
     CHECK(!event_wait(&replacement.finished, 0));
     event_set(&finish_old);
     finish_job(&old, MAPPED_ERR_VIEW_INVALIDATED);
-    finish_job(&replacement, 37);
+    finish_job(&replacement, MAPPED_OK);
 
 #if defined(_WIN32)
     const HANDLE file = CreateFileA(path, GENERIC_WRITE,
@@ -564,7 +563,7 @@ static void test_recovery(void)
     CHECK(CloseHandle(file));
     read_job shortened;
     start_job(&shortened, path, page, NULL, false);
-    finish_job(&shortened, 37);
+    finish_job(&shortened, MAPPED_OK);
 #endif
     event_destroy(&start_fault);
     event_destroy(&finish_old);
@@ -586,41 +585,32 @@ static void test_capacity(void)
         CHECK(event_wait(&jobs[index].entered, timeout_ms));
     }
     int calls = 0;
-    CHECK(mapped_read(paths[0], count_read, &calls) == 37 && calls == 1);
-    CHECK(mapped_read(paths[capacity], count_read, &calls) == MAPPED_ERR_CAPACITY && calls == 1);
+    CHECK(count_read(paths[0], &calls) == MAPPED_OK && calls == 1);
+    CHECK(count_read(paths[capacity], &calls) == MAPPED_ERR_CAPACITY && calls == 1);
 
     event_set(&proceed);
     for (unsigned index = 0; index < capacity; ++index) {
-        finish_job(&jobs[index], 37);
+        finish_job(&jobs[index], MAPPED_OK);
     }
-    CHECK(mapped_read(paths[capacity], count_read, &calls) == 37 && calls == 2);
+    CHECK(count_read(paths[capacity], &calls) == MAPPED_OK && calls == 2);
     for (unsigned index = 0; index <= capacity; ++index) {
         CHECK(remove(paths[index]) == 0);
     }
     event_destroy(&proceed);
 }
 
-typedef struct {
-    const uint8_t *data;
-    size_t size;
-} expected_view;
-
-static int compare_view(const uint8_t *data, size_t size, void *opaque)
-{
-    const expected_view *expected = opaque;
-    CHECK(size == expected->size);
-    if (size != 0) {
-        CHECK(memcmp(data, expected->data, size) == 0);
-    } else {
-        CHECK(data == NULL);
-    }
-    return MAPPED_OK;
-}
-
 static void check_view(const char *path, const uint8_t *data, size_t size)
 {
-    expected_view expected = {data, size};
-    CHECK(mapped_read(path, compare_view, &expected) == MAPPED_OK);
+    mapped_status status;
+    TEST_READ_SCOPE(path, status, {
+        CHECK(mapped_size == size);
+        if (size != 0) {
+            CHECK(memcmp(mapped_data, data, size) == 0);
+        } else {
+            CHECK(mapped_data == NULL);
+        }
+    });
+    CHECK(status == MAPPED_OK);
 }
 
 static void test_write_edits(void)
@@ -753,9 +743,9 @@ static void test_writer_admission_with_alias(bool hard_link)
     CHECK(mapped_write_end() == MAPPED_OK);
     check_view(other_path, (const uint8_t *)"S", 1);
     event_set(&proceed);
-    finish_job(&active, 37);
+    finish_job(&active, MAPPED_OK);
     finish_writer(&writer);
-    finish_job(&late, 37);
+    finish_job(&late, MAPPED_OK);
 
     event_destroy(&proceed);
     if (hard_link) {
@@ -861,13 +851,17 @@ static void test_edit_scope(void)
     CHECK(mapped_insert(0, (const uint8_t *)"X", 1) == MAPPED_ERR_NO_WRITE_SESSION);
     CHECK(mapped_erase(0, 1) == MAPPED_ERR_NO_WRITE_SESSION);
     CHECK(mapped_write_end() == MAPPED_ERR_NO_WRITE_SESSION);
-    CHECK(mapped_write_begin(".") == MAPPED_ERR_OPEN);
+    mapped_status status;
+    MAPPED_WRITE_SCOPE(".", status) {
+        CHECK(false);
+    }
+    CHECK(status == MAPPED_ERR_OPEN);
     CHECK(mapped_write_end() == MAPPED_ERR_NO_WRITE_SESSION);
     CHECK(mapped_write_begin(path) == MAPPED_OK);
     CHECK(mapped_write_begin(alias) == MAPPED_ERR_REENTRANT);
     CHECK(mapped_atomic_write(alias, 0, (const uint8_t *)"X", 1) == MAPPED_ERR_REENTRANT);
     int calls = 0;
-    CHECK(mapped_read(alias, count_read, &calls) == MAPPED_ERR_REENTRANT && calls == 0);
+    CHECK(count_read(alias, &calls) == MAPPED_ERR_REENTRANT && calls == 0);
 
     write_job other;
     start_writer(&other, other_path);
@@ -885,16 +879,19 @@ static void test_edit_scope(void)
     start_job(&reader, alias, 5, NULL, false);
     CHECK(!event_wait(&reader.entered, quiet_ms));
     CHECK(mapped_write_end() == MAPPED_OK);
-    finish_job(&reader, 37);
+    finish_job(&reader, MAPPED_OK);
     check_view(path, (const uint8_t *)"RXYCB", 5);
     check_view(other_path, (const uint8_t *)"RR", 2);
     CHECK(mapped_write_end() == MAPPED_ERR_NO_WRITE_SESSION);
 
-    CHECK(mapped_write_begin(path) == MAPPED_OK);
-    CHECK(mapped_write(0, (const uint8_t *)"Z", 1) == MAPPED_OK);
-    CHECK(mapped_erase(5, 1) == MAPPED_ERR_INVALID_ARGUMENT);
-    CHECK(mapped_insert(0, (const uint8_t *)"Z", 1) == MAPPED_ERR_INVALID_ARGUMENT);
-    CHECK(mapped_write_end() == MAPPED_ERR_INVALID_ARGUMENT);
+    MAPPED_WRITE_SCOPE(path, status) {
+        CHECK(mapped_write(0, (const uint8_t *)"Z", 1) == MAPPED_OK);
+        CHECK(mapped_erase(5, 1) == MAPPED_ERR_INVALID_ARGUMENT);
+        CHECK(mapped_insert(0, (const uint8_t *)"Z", 1) == MAPPED_ERR_INVALID_ARGUMENT);
+        break;
+    }
+    CHECK(status == MAPPED_ERR_INVALID_ARGUMENT);
+    CHECK(mapped_write_end() == MAPPED_ERR_NO_WRITE_SESSION);
     check_view(path, (const uint8_t *)"ZXYCB", 5);
     CHECK(remove(path) == 0 && remove(other_path) == 0);
 }
@@ -910,9 +907,9 @@ static void test_blocked_signal(void)
     CHECK(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGBUS) == 0);
     CHECK(pthread_sigmask(SIG_BLOCK, &mask, &old) == 0);
     int calls = 0;
-    CHECK(mapped_read(path, count_read, &calls) == MAPPED_ERR_PROTECTION && calls == 0);
+    CHECK(count_read(path, &calls) == MAPPED_ERR_PROTECTION && calls == 0);
     CHECK(pthread_sigmask(SIG_SETMASK, &old, NULL) == 0);
-    CHECK(mapped_read(path, count_read, &calls) == 37 && calls == 1);
+    CHECK(count_read(path, &calls) == MAPPED_OK && calls == 1);
     CHECK(remove(path) == 0);
 }
 
@@ -933,18 +930,9 @@ static void test_claimed_signal(void)
     action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
     CHECK(sigemptyset(&action.sa_mask) == 0 && sigaction(SIGBUS, &action, NULL) == 0);
     int calls = 0;
-    CHECK(mapped_read(path, count_read, &calls) == MAPPED_ERR_PROTECTION && calls == 0);
+    CHECK(count_read(path, &calls) == MAPPED_ERR_PROTECTION && calls == 0);
     CHECK(sigaction(SIGBUS, NULL, &after) == 0 && after.sa_sigaction == application_sigbus);
     CHECK(remove(path) == 0);
-}
-
-static int unrelated_signal(const uint8_t *data, size_t size, void *opaque)
-{
-    (void)data;
-    (void)size;
-    (void)opaque;
-    raise(SIGBUS);
-    return MAPPED_OK;
 }
 
 static void test_unrelated_signal(void)
@@ -956,7 +944,8 @@ static void test_unrelated_signal(void)
     if (child == 0) {
         const struct rlimit limit = {0, 0};
         setrlimit(RLIMIT_CORE, &limit);
-        (void)mapped_read(path, unrelated_signal, NULL);
+        mapped_status read_status;
+        TEST_READ_SCOPE(path, read_status, { raise(SIGBUS); });
         _exit(1);
     }
     int status;
@@ -964,13 +953,10 @@ static void test_unrelated_signal(void)
     CHECK(remove(path) == 0);
 }
 
-static int touch_unrelated_mapping(const uint8_t *data, size_t size, void *opaque)
+static void touch_mapping(const uint8_t *data)
 {
-    (void)data;
-    (void)size;
-    const uint8_t byte = *(const volatile uint8_t *)opaque;
+    const uint8_t byte = *(const volatile uint8_t *)data;
     (void)byte;
-    return MAPPED_OK;
 }
 
 static void test_kernel_fault_filter(bool wrong_thread)
@@ -992,13 +978,14 @@ static void test_kernel_fault_filter(bool wrong_thread)
             CHECK(event_wait(&worker.entered, timeout_ms));
             const int file = open(path, O_RDWR);
             CHECK(file >= 0 && ftruncate(file, 0) == 0);
-            (void)touch_unrelated_mapping(NULL, 0, (void *)worker.view);
+            touch_mapping(worker.view);
         } else {
             const int file = open(outside, O_RDWR);
             CHECK(file >= 0);
             void *mapping = mmap(NULL, page, PROT_READ, MAP_SHARED, file, 0);
             CHECK(mapping != MAP_FAILED && ftruncate(file, 0) == 0);
-            (void)mapped_read(path, touch_unrelated_mapping, mapping);
+            mapped_status read_status;
+            TEST_READ_SCOPE(path, read_status, { touch_mapping(mapping); });
         }
         _exit(1);
     }
@@ -1017,11 +1004,11 @@ static void test_shrink_without_fault(void)
     make_file(path, sizeof(path), 0, 2 * page);
     read_job before, after;
     start_job(&before, path, 2 * page, NULL, false);
-    finish_job(&before, 37);
+    finish_job(&before, MAPPED_OK);
     const int file = open(path, O_RDWR);
     CHECK(file >= 0 && ftruncate(file, (off_t)page) == 0 && close(file) == 0);
     start_job(&after, path, 2 * page, NULL, false);
-    finish_job(&after, 37);
+    finish_job(&after, MAPPED_OK);
     CHECK(before.view == after.view);
     CHECK(remove(path) == 0);
 }
@@ -1041,12 +1028,12 @@ static void test_checkpoints(void)
         CHECK(event_wait(&jobs[index].entered, timeout_ms));
     }
     int calls = 0;
-    CHECK(mapped_read(path, count_read, &calls) == MAPPED_ERR_PROTECTION && calls == 0);
+    CHECK(count_read(path, &calls) == MAPPED_ERR_PROTECTION && calls == 0);
     event_set(&proceed);
     for (unsigned index = 0; index < capacity; ++index) {
-        finish_job(&jobs[index], 37);
+        finish_job(&jobs[index], MAPPED_OK);
     }
-    CHECK(mapped_read(path, count_read, &calls) == 37 && calls == 1);
+    CHECK(count_read(path, &calls) == MAPPED_OK && calls == 1);
     event_destroy(&proceed);
     CHECK(remove(path) == 0);
 }

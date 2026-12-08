@@ -170,13 +170,13 @@ static void test_recovery_contention(bool full_pool)
     CHECK(event_wait(&between.entered, timeout_ms) && event_wait(&fresh.entered, timeout_ms));
     CHECK(between.view == fresh.view && maps() == initial_maps + 2);
     event_set(&finish_new);
-    finish_job(&fresh, 37);
-    finish_job(&between, 37);
+    finish_job(&fresh, MAPPED_OK);
+    finish_job(&between, MAPPED_OK);
 
     if (full_pool) {
         event_set(&free_pool);
         for (unsigned i = 0; i < other_files; ++i) {
-            finish_job(&extra[i], 37);
+            finish_job(&extra[i], MAPPED_OK);
             CHECK(remove(others[i]) == 0);
         }
     }
@@ -201,19 +201,19 @@ static void test_mapping_errors(void)
     int calls = 0;
     const fault_step map_failure[] = {{TEST_MAP, -EIO}};
     SET_FAULTS(map_failure);
-    CHECK(mapped_read(path, count_read, &calls) == MAPPED_ERR_MAP && calls == 0);
+    CHECK(count_read(path, &calls) == MAPPED_ERR_MAP && calls == 0);
     finish_faults();
-    CHECK(mapped_read(path, count_read, &calls) == 37 && calls == 1);
+    CHECK(count_read(path, &calls) == MAPPED_OK && calls == 1);
 
     const fault_step unmap_failure[] = {{TEST_UNMAP, -EIO}};
     SET_FAULTS(unmap_failure);
 #if defined(_WIN32)
-    CHECK(mapped_read(path, count_read, &calls) == MAPPED_ERR_MAP && calls == 2);
+    CHECK(count_read(path, &calls) == MAPPED_ERR_MAP && calls == 2);
 #else
     CHECK(mapped_write_begin(path) == MAPPED_OK);
     CHECK(mapped_erase(0, 1) == MAPPED_ERR_MAP);
     CHECK(mapped_write_end() == MAPPED_ERR_MAP);
-    CHECK(mapped_read(path, count_read, &calls) == 37 && calls == 2);
+    CHECK(count_read(path, &calls) == MAPPED_OK && calls == 2);
 #endif
     finish_faults();
     CHECK(mapped_write_begin(path) == MAPPED_OK);
@@ -223,45 +223,46 @@ static void test_mapping_errors(void)
     CHECK(remove(path) == 0);
 }
 
-static int fail_read_view(const uint8_t *data, size_t size, void *opaque)
+static void fail_read_view(const uint8_t *data, size_t size, const int *file)
 {
     CHECK(size != 0);
 #if defined(_WIN32)
-    (void)opaque;
+    (void)file;
     const ULONG_PTR parameters[] = {0, (ULONG_PTR)data, ERROR_READ_FAULT};
     RaiseException(EXCEPTION_IN_PAGE_ERROR, 0, 3, parameters);
 #else
-    CHECK(ftruncate(*(const int *)opaque, 0) == 0);
+    CHECK(ftruncate(*file, 0) == 0);
     const uint8_t value = *(const volatile uint8_t *)data;
     (void)value;
 #endif
     CHECK(false);
-    return MAPPED_OK;
 }
 
 static void test_retired_view_unmap_failure(void)
 {
     char path[80];
     make_file(path, sizeof(path), 0, 13);
-    void *argument = NULL;
+    const int *argument = NULL;
 #if !defined(_WIN32)
     const int file = open(path, O_RDWR);
     CHECK(file >= 0);
-    argument = (void *)&file;
+    argument = &file;
 #endif
     const fault_step unmap_failure[] = {{TEST_UNMAP, -EIO}};
     SET_FAULTS(unmap_failure);
-    CHECK(mapped_read(path, fail_read_view, argument) == MAPPED_ERR_MAPPING_FAULT);
+    mapped_status status;
+    TEST_READ_SCOPE(path, status, { fail_read_view(mapped_data, mapped_size, argument); });
+    CHECK(status == MAPPED_ERR_MAPPING_FAULT);
     finish_faults();
 #if !defined(_WIN32)
     CHECK(close(file) == 0);
 #endif
     int calls = 0;
-    CHECK(mapped_read(path, count_read, &calls) == MAPPED_ERR_MAP && calls == 0);
+    CHECK(count_read(path, &calls) == MAPPED_ERR_MAP && calls == 0);
     CHECK(mapped_write_begin(path) == MAPPED_OK);
     CHECK(mapped_insert(0, (const uint8_t *)"R", 1) == MAPPED_OK);
     CHECK(mapped_write_end() == MAPPED_OK);
-    CHECK(mapped_read(path, count_read, &calls) == 37 && calls == 1);
+    CHECK(count_read(path, &calls) == MAPPED_OK && calls == 1);
     CHECK(remove(path) == 0);
 }
 
@@ -274,16 +275,16 @@ static void test_eviction_order(void)
     for (unsigned i = 0; i < 12; ++i) {
         make_file(paths[i], sizeof(paths[i]), i, 13);
         if (i < 10) {
-            CHECK(mapped_read(paths[i], count_read, &calls) == 37);
+            CHECK(count_read(paths[i], &calls) == MAPPED_OK);
             slots[i] = reserved_slot;
             CHECK(slots[i] && !evicted_slot);
         }
     }
-    CHECK(mapped_read(paths[0], count_read, &calls) == 37);
+    CHECK(count_read(paths[0], &calls) == MAPPED_OK);
     CHECK(reserved_slot == slots[0]);
-    CHECK(mapped_read(paths[10], count_read, &calls) == 37);
+    CHECK(count_read(paths[10], &calls) == MAPPED_OK);
     CHECK(evicted_slot == slots[1] && reserved_slot == slots[1]);
-    CHECK(mapped_read(paths[11], count_read, &calls) == 37);
+    CHECK(count_read(paths[11], &calls) == MAPPED_OK);
     CHECK(evicted_slot == slots[2] && reserved_slot == slots[2]);
     for (unsigned i = 0; i < 12; ++i) {
         CHECK(remove(paths[i]) == 0);
@@ -334,10 +335,10 @@ static void test_lock_lifetime(void)
     CHECK(event_wait(&first.entered, timeout_ms) && event_wait(&second.entered, timeout_ms));
     CHECK(!can_lock_exclusively(path));
     event_set(&first_exit);
-    finish_job(&first, 37);
+    finish_job(&first, MAPPED_OK);
     CHECK(!can_lock_exclusively(path));
     event_set(&second_exit);
-    finish_job(&second, 37);
+    finish_job(&second, MAPPED_OK);
     CHECK(can_lock_exclusively(path));
 
     flush_entered = &flushing;
@@ -356,7 +357,7 @@ static void test_lock_lifetime(void)
     CHECK(!event_wait(&queued_read.entered, quiet_ms));
     event_set(&finish_unlock);
     finish_writer(&writer);
-    finish_job(&queued_read, 37);
+    finish_job(&queued_read, MAPPED_OK);
     CHECK(can_lock_exclusively(path));
     CHECK(remove(path) == 0);
     event_destroy(&first_exit);
@@ -374,7 +375,7 @@ static void test_lock_failures(void)
     int calls = 0;
     const fault_step lock_failure[] = {{TEST_LOCK, -EIO}};
     SET_FAULTS(lock_failure);
-    CHECK(mapped_read(path, count_read, &calls) == MAPPED_ERR_LOCK && calls == 0);
+    CHECK(count_read(path, &calls) == MAPPED_ERR_LOCK && calls == 0);
     finish_faults();
     SET_FAULTS(lock_failure);
     CHECK(mapped_write_begin(path) == MAPPED_ERR_LOCK);
@@ -384,12 +385,12 @@ static void test_lock_failures(void)
 #if !defined(_WIN32)
     const fault_step interrupted[] = {{TEST_LOCK, -EINTR}};
     SET_FAULTS(interrupted);
-    CHECK(mapped_read(path, count_read, &calls) == 37 && calls == 1);
+    CHECK(count_read(path, &calls) == MAPPED_OK && calls == 1);
     finish_faults();
 #endif
     const fault_step unlock_failure[] = {{TEST_UNLOCK, -EIO}};
     SET_FAULTS(unlock_failure);
-    CHECK(mapped_read(path, count_read, &calls) == MAPPED_ERR_LOCK);
+    CHECK(count_read(path, &calls) == MAPPED_ERR_LOCK);
     finish_faults();
     CHECK(can_lock_exclusively(path));
 
@@ -398,7 +399,7 @@ static void test_lock_failures(void)
     char second[80];
     make_file(second, sizeof(second), 1, 13);
     SET_FAULTS(two_failures);
-    CHECK(mapped_read(second, count_read, &calls) == MAPPED_ERR_MAP);
+    CHECK(count_read(second, &calls) == MAPPED_ERR_MAP);
     finish_faults();
     SET_FAULTS(unlock_failure);
     CHECK(mapped_write_begin(second) == MAPPED_OK);

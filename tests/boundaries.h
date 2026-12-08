@@ -116,15 +116,6 @@ static void test_atomic_publication(void)
 
 static const int64_t large_offset = INT64_C(0x100000000) + 8;
 
-static int check_large_view(const uint8_t *data, size_t size, void *args)
-{
-    (void)args;
-    CHECK(size == (size_t)large_offset + 9);
-    CHECK(data[0] == 'R' && data[(size_t)large_offset + 1] == 'X');
-    CHECK(data[(size_t)large_offset + 8] == 'Y');
-    return MAPPED_OK;
-}
-
 static void test_write_boundaries(void)
 {
     char original[80], path[96];
@@ -141,7 +132,7 @@ static void test_write_boundaries(void)
     CHECK(rename(original, path) == 0 && chmod(path, S_IRUSR) == 0);
 #endif
     int calls = 0;
-    CHECK(mapped_read(path, count_read, &calls) == 37 && calls == 1);
+    CHECK(count_read(path, &calls) == MAPPED_OK && calls == 1);
 #if defined(_WIN32)
     CHECK(mapped_write_begin(path) == MAPPED_ERR_OPEN);
     CHECK(SetFileAttributesW(target, FILE_ATTRIBUTE_NORMAL));
@@ -167,7 +158,13 @@ static void test_write_boundaries(void)
     CHECK(mapped_write_begin(path) == MAPPED_OK);
     CHECK(mapped_write(large_offset + 8, (const uint8_t *)"Y", 1) == MAPPED_OK);
     CHECK(mapped_write_end() == MAPPED_OK);
-    CHECK(mapped_read(path, check_large_view, NULL) == MAPPED_OK);
+    mapped_status status;
+    TEST_READ_SCOPE(path, status, {
+        CHECK(mapped_size == (size_t)large_offset + 9);
+        CHECK(mapped_data[0] == 'R' && mapped_data[(size_t)large_offset + 1] == 'X');
+        CHECK(mapped_data[(size_t)large_offset + 8] == 'Y');
+    });
+    CHECK(status == MAPPED_OK);
 #if defined(_WIN32)
     CHECK(DeleteFileW(target));
 #else
@@ -178,30 +175,35 @@ static void test_write_boundaries(void)
 #if defined(_WIN32) && defined(MAPPED_FILE_IO_TEST_HOOKS)
 typedef enum { WRONG_EXCEPTION_TYPE, WRONG_EXCEPTION_ADDRESS, WRONG_EXCEPTION_PARAMETERS } exception_case;
 
-static int raise_unrelated_exception(const uint8_t *data, size_t size, void *args)
+static void raise_unrelated_exception(const uint8_t *data, size_t size, exception_case test)
 {
-    const exception_case test = *(const exception_case *)args;
     const DWORD code = test == WRONG_EXCEPTION_TYPE ? EXCEPTION_ACCESS_VIOLATION : EXCEPTION_IN_PAGE_ERROR;
     const ULONG_PTR parameters[] = {
         0, (ULONG_PTR)(test == WRONG_EXCEPTION_ADDRESS ? data + size : data), ERROR_READ_FAULT
     };
     RaiseException(code, 0, test == WRONG_EXCEPTION_PARAMETERS ? 1 : 3, parameters);
     CHECK(false);
-    return MAPPED_OK;
 }
 
 static void test_exception_filter(exception_case test)
 {
-    uint8_t view[13] = {0};
+    char path[80];
+    make_file(path, sizeof(path), 0, 13);
     bool propagated = false;
     __try {
-        (void)mapped_test_guarded_call(view, sizeof(view), raise_unrelated_exception, &test);
+        mapped_status status;
+        MAPPED_READ_SCOPE(path, status, {
+            raise_unrelated_exception(mapped_data, mapped_size, test);
+        });
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         CHECK(GetExceptionCode() ==
               (test == WRONG_EXCEPTION_TYPE ? EXCEPTION_ACCESS_VIOLATION : EXCEPTION_IN_PAGE_ERROR));
         propagated = true;
     }
     CHECK(propagated);
+    int calls = 0;
+    CHECK(count_read(path, &calls) == MAPPED_OK && calls == 1);
+    CHECK(remove(path) == 0);
 }
 
 static void test_wrong_exception_type(void) { test_exception_filter(WRONG_EXCEPTION_TYPE); }

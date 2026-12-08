@@ -1,8 +1,30 @@
+// MAPPED_READ_SCOPE(path, status) { ... } holds a shared lock while the
+// block gets a read-only pointer, mapped_data, and a byte count, mapped_size.
+// An empty file gives NULL and zero. A mapping fault sets an error in status.
+// Use copied outputs only on MAPPED_OK. On Windows, pass the block as the
+// third macro argument.
+//
+// MAPPED_WRITE_SCOPE(path, status) { ... } holds an exclusive lock. Use
+// mapped_write(), mapped_insert(), and mapped_erase() inside the block. Edits
+// apply immediately. The scope flushes pending changes and releases the lock.
+// Both scopes store a mapped_status after setup fails or cleanup finishes.
+// Let the block finish before returning or jumping away so cleanup can run.
+//
+// Call mapped_atomic_write() outside either scope for a single overwrite
+// within one aligned 4- or 8-byte word. It takes its own exclusive lock,
+// flushes the change, and releases the lock before returning.
+
 #ifndef MAPPED_FILE_IO_H
 #define MAPPED_FILE_IO_H
 
 #include <stddef.h>
 #include <stdint.h>
+
+#if defined(_WIN32)
+#include <excpt.h>
+#else
+#include <setjmp.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,51 +50,96 @@ typedef enum {
     MAPPED_ERR_FILE_CHANGED = -16
 } mapped_status;
 
-typedef int (*mapped_read_callback)(const uint8_t *data, size_t size, void *args);
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+#if !defined(_WIN32)
+    sigjmp_buf jump;
+#endif
+} mapped_read_checkpoint;
 
-// Copies in the same process join a dispatcher on first use. Its code and
-// state remain resident until process exit. Call outside loader callbacks
-// and after exec when starting a child of a multithreaded process.
+typedef struct {
+    mapped_read_checkpoint checkpoint;
+    void *file;
+#if defined(_WIN32)
+    void *lease;
+#else
+    int lease;
+#endif
+    int guard;
+    mapped_status *output;
+    mapped_status result;
+} mapped_read_scope_state;
 
-// mapped_read calls your callback on the same thread before it returns.
-// The callback gets the file bytes and the byte count.
-// Use the byte pointer only inside the callback. An empty file gives you
-// a null pointer and a byte count of 0.
-//
-// Use args to pass extra inputs to the callback or get results back from it.
-// For example, pass &result to let the callback write to result. To pass
-// several inputs or results, put them in a struct and pass its address.
-// mapped_read gives the callback the same pointer as its third argument.
-// Inside the callback, assign args to a pointer of the original type
-// before using it. Keep the variable or struct alive until mapped_read
-// returns. Pass nullptr if the callback needs no extra inputs or outputs.
-//
-// Return 0 from the callback for success, or a positive code of your own.
-// If mapped_read returns a negative error, discard the callback's output.
-// On POSIX, keep SIGBUS unblocked on the calling thread and leave the
-// library's SIGBUS handler installed.
-int mapped_read(const char *path, mapped_read_callback callback, void *args);
+mapped_read_scope_state *mapped_read_scope_enter(const char *path, mapped_status *status,
+                                                mapped_read_scope_state *scope);
+void mapped_read_scope_leave(mapped_read_scope_state *scope);
+#if defined(_WIN32)
+struct _EXCEPTION_POINTERS;
+int mapped_read_scope_filter(const struct _EXCEPTION_POINTERS *exception,
+                             const mapped_read_scope_state *scope);
+#else
+const uint8_t *mapped_read_scope_arm(mapped_read_scope_state *scope);
+#endif
 
-// Call mapped_write_begin before editing. Each thread can have one session.
-// All offsets and sizes are in bytes. Use mapped_write to overwrite,
-// mapped_insert to add bytes, or mapped_erase to remove them.
-//
-// Each edit changes the file right away. After the first error, later edits
-// return that error. If the path now points to a different file or is gone,
-// a nonempty edit returns MAPPED_ERR_FILE_CHANGED before writing.
-//
-// If begin succeeds, always call mapped_write_end on the same thread,
-// even if an edit failed. It flushes the changes and releases the locks.
+#if defined(_WIN32)
+#define MAPPED_READ_SCOPE(path, status, ...) \
+    MAPPED_READ_SCOPE_DETAIL(mapped_read_scope_enter, mapped_read_scope_leave, \
+                             mapped_read_scope_filter, path, status, __VA_ARGS__)
+
+#define MAPPED_READ_SCOPE_DETAIL(enter, leave, filter, path, status, ...) \
+    for (mapped_read_scope_state mapped_scope_, \
+         *mapped_once_ = (enter)((path), &(status), &mapped_scope_); \
+         mapped_once_; mapped_once_ = NULL) { \
+        const uint8_t *mapped_data = mapped_scope_.checkpoint.data; \
+        const size_t mapped_size = mapped_scope_.checkpoint.size; \
+        (void)mapped_data; \
+        (void)mapped_size; \
+        __try { \
+            __try { \
+                for (int mapped_body_ = 1; mapped_body_; mapped_body_ = 0) __VA_ARGS__ \
+            } __except ((filter)((const struct _EXCEPTION_POINTERS *)GetExceptionInformation(), \
+                                 &mapped_scope_)) { \
+                mapped_scope_.result = MAPPED_ERR_MAPPING_FAULT; \
+            } \
+        } __finally { \
+            (leave)(&mapped_scope_); \
+        } \
+    }
+#else
+#define MAPPED_READ_SCOPE(path, status) \
+    MAPPED_READ_SCOPE_DETAIL(mapped_read_scope_enter, mapped_read_scope_leave, \
+                             mapped_read_scope_arm, path, status)
+
+#define MAPPED_READ_SCOPE_DETAIL(enter, leave, arm, path, status) \
+    for (mapped_read_scope_state mapped_scope_, \
+         *mapped_once_ = (enter)((path), &(status), &mapped_scope_); \
+         mapped_once_; (leave)(mapped_once_), mapped_once_ = NULL) \
+        switch (sigsetjmp(mapped_scope_.checkpoint.jump, 1)) \
+            case 0: \
+                for (const uint8_t *mapped_data = (arm)(&mapped_scope_), \
+                                   *const *mapped_bytes_ = &mapped_data; \
+                     mapped_bytes_; mapped_scope_.result = MAPPED_OK, mapped_bytes_ = NULL) \
+                    for (size_t mapped_size = mapped_scope_.checkpoint.size, \
+                                *mapped_length_ = &mapped_size; \
+                         mapped_length_; mapped_length_ = NULL)
+#endif
+
 int mapped_write_begin(const char *path);
 int mapped_write(int64_t offset, const uint8_t *data, size_t size);
 int mapped_insert(int64_t offset, const uint8_t *data, size_t size);
 int mapped_erase(int64_t offset, size_t size);
 int mapped_write_end(void);
 
-// Use mapped_atomic_write for a single edit outside a write session.
-// The bytes must fit inside one aligned 4-byte or 8-byte word.
-// It checks the path before writing and flushes the change before returning
-// success. Near the end of the file, it can extend the file to fit that word.
+#define MAPPED_WRITE_SCOPE(path, status) \
+    for (mapped_status *mapped_write_status_ = &(status), \
+                       *mapped_write_once_ = \
+                           (*mapped_write_status_ = (mapped_status)mapped_write_begin(path)) == MAPPED_OK \
+                               ? mapped_write_status_ : NULL; \
+         mapped_write_once_; \
+         *mapped_write_status_ = (mapped_status)mapped_write_end(), mapped_write_once_ = NULL) \
+        for (int mapped_write_body_ = 1; mapped_write_body_; mapped_write_body_ = 0)
+
 int mapped_atomic_write(const char *path, int64_t offset, const uint8_t *data, size_t size);
 
 #ifdef __cplusplus

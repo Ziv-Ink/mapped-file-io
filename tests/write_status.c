@@ -72,13 +72,15 @@ static void check_scoped_flush(void)
 
     scenario = NORMAL_FLUSH;
     flush_calls = 0;
-    CHECK(mapped_write_begin(path) == MAPPED_OK);
-    path[0] = '\0'; /* The session owns a copy of the path. */
-    CHECK(mapped_write(1, (const uint8_t *)"XY", 2) == MAPPED_OK);
-    CHECK(mapped_insert(3, (const uint8_t *)"Z", 1) == MAPPED_OK);
-    CHECK(mapped_erase(0, 1) == MAPPED_OK);
-    CHECK(flush_calls == 0);
-    CHECK(mapped_write_end() == MAPPED_OK);
+    mapped_status status;
+    MAPPED_WRITE_SCOPE(path, status) {
+        path[0] = '\0'; /* The session owns a copy of the path. */
+        CHECK(mapped_write(1, (const uint8_t *)"XY", 2) == MAPPED_OK);
+        CHECK(mapped_insert(3, (const uint8_t *)"Z", 1) == MAPPED_OK);
+        CHECK(mapped_erase(0, 1) == MAPPED_OK);
+        CHECK(flush_calls == 0);
+    }
+    CHECK(status == MAPPED_OK);
     CHECK(flush_calls == 1);
     check_contents(original_path, "XYZ");
 
@@ -87,9 +89,10 @@ static void check_scoped_flush(void)
     CHECK(flush_calls == 1);
 
     scenario = FAIL_FLUSH;
-    CHECK(mapped_write_begin(original_path) == MAPPED_OK);
-    CHECK(mapped_write(0, (const uint8_t *)"A", 1) == MAPPED_OK);
-    CHECK(mapped_write_end() == MAPPED_ERR_FLUSH_FAILED);
+    MAPPED_WRITE_SCOPE(original_path, status) {
+        CHECK(mapped_write(0, (const uint8_t *)"A", 1) == MAPPED_OK);
+    }
+    CHECK(status == MAPPED_ERR_FLUSH_FAILED);
     CHECK(flush_calls == 2);
     check_contents(original_path, "AYZ");
 

@@ -1,7 +1,7 @@
 # Mapped File I/O
 
-A standalone C11 library for synchronous, path-based mapped file I/O. Reads
-run a callback on the calling thread. Multiple readers can share the same
+A standalone C11 library for synchronous, path-based mapped file I/O. Read
+scopes borrow bytes on the calling thread. Multiple readers can share the same
 file, and a write session holds exclusive access until it ends.
 
 ## Build and test
@@ -16,13 +16,47 @@ The default build produces a static library. Set `-DBUILD_SHARED_LIBS=ON`
 when configuring to build a shared library. Include
 [mapped_file_io.h](mapped_file_io.h) and link `c_mapped_file_io::c_mapped_file_io`.
 
-- Use `mapped_read()` to access a borrowed read view. If a mapping fault
-  invalidates the read, discard its output and decide whether to retry.
-- Call `mapped_write_begin()`, then `mapped_write()`, `mapped_insert()`, or
-  `mapped_erase()`. Always call `mapped_write_end()` on the same thread after
-  a successful begin, including after an edit error. Edits apply immediately,
-  and ending the session flushes pending changes and releases the locks.
-- Use `mapped_atomic_write()` for a separate atomic overwrite.
+## Read and write scopes
+
+On POSIX, the read scope takes a trailing block. Compile strict-C callers with
+`_POSIX_C_SOURCE=200809L` or equivalent POSIX declarations enabled before
+including system headers so `<setjmp.h>` exposes the signal checkpoint API.
+
+```c
+mapped_status status;
+MAPPED_READ_SCOPE(path, status) {
+    inspect_bytes(mapped_data, mapped_size);
+}
+```
+
+On Windows, put the block inside the macro call so MSVC can place its exception
+handler after the body.
+
+```c
+MAPPED_READ_SCOPE(path, status, {
+    inspect_bytes(mapped_data, mapped_size);
+});
+```
+
+The block runs at most once. An empty file supplies `NULL` and zero. Keep the
+borrowed pointer on the calling thread and inside the block. Discard read
+outputs on any error. A mapping fault can bypass cleanup within the block.
+
+```c
+MAPPED_WRITE_SCOPE(path, status) {
+    mapped_write(offset, bytes, size);
+}
+```
+
+The write block also supports `mapped_insert()` and `mapped_erase()`. Edits
+apply immediately. Ending the scope flushes pending changes and releases the
+locks. The status reports a setup or cleanup failure or the first edit error.
+Use `mapped_atomic_write()` for a separate atomic overwrite. The explicit
+`mapped_write_begin()` and `mapped_write_end()` functions also support sessions
+that span multiple calls.
+
+Check `status` after the block. Place returns, jumps out of the block, and
+other nonlocal exits after the scope so cleanup runs.
 
 ## Shared dispatcher
 
@@ -38,8 +72,8 @@ when plugins make their first calls at the same time. It gives each joining
 copy the dispatcher's API address after checking that the peer belongs to the
 same process.
 
-Each copy caches that address. The listener serves discovery only. Reads,
-writes, and callbacks run on the calling thread and use the same mapping pool,
+Each copy caches that address. The listener serves discovery only. Reads and
+writes run on the calling thread and use the same mapping pool,
 file locks, and thread-local write sessions. On POSIX, the owner installs the
 SIGBUS handler on first protected use and shares one checkpoint registry.
 Windows uses scoped structured exception handling for mapped I/O faults.

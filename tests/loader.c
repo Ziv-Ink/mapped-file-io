@@ -28,7 +28,13 @@ int mapped_test_hook(mapped_test_point point, const void *address, size_t size)
 #endif
 
 typedef struct {
-    int (*read)(const char *, mapped_read_callback, void *);
+    mapped_read_scope_state *(*read_enter)(const char *, mapped_status *, mapped_read_scope_state *);
+    void (*read_leave)(mapped_read_scope_state *);
+#if defined(_WIN32)
+    int (*read_filter)(const struct _EXCEPTION_POINTERS *, const mapped_read_scope_state *);
+#else
+    const uint8_t *(*read_arm)(mapped_read_scope_state *);
+#endif
     int (*begin)(const char *);
     int (*write)(int64_t, const uint8_t *, size_t);
     int (*insert)(int64_t, const uint8_t *, size_t);
@@ -42,7 +48,13 @@ typedef struct {
 
 #if defined(MAPPED_IO_TEST_PLUGIN) || defined(MAPPED_IO_TEST_HOST)
 static const plugin_api own_api = {
-    mapped_read, mapped_write_begin, mapped_write, mapped_insert, mapped_erase, mapped_write_end,
+    mapped_read_scope_enter, mapped_read_scope_leave,
+#if defined(_WIN32)
+    mapped_read_scope_filter,
+#else
+    mapped_read_scope_arm,
+#endif
+    mapped_write_begin, mapped_write, mapped_insert, mapped_erase, mapped_write_end,
     mapped_atomic_write
 #if defined(MAPPED_FILE_IO_TEST_HOOKS)
     , set_hook
@@ -94,6 +106,16 @@ static pthread_cond_t gate_changed = PTHREAD_COND_INITIALIZER;
         exit(1); \
     } \
 } while (0)
+
+#if defined(_WIN32)
+#define PLUGIN_READ_SCOPE(api, path, status, ...) \
+    MAPPED_READ_SCOPE_DETAIL((api)->read_enter, (api)->read_leave, (api)->read_filter, \
+                             path, status, __VA_ARGS__)
+#else
+#define PLUGIN_READ_SCOPE(api, path, status, ...) \
+    MAPPED_READ_SCOPE_DETAIL((api)->read_enter, (api)->read_leave, (api)->read_arm, \
+                             path, status) __VA_ARGS__
+#endif
 
 static const plugin_api *load_plugin(const char *path, module_handle *module)
 {
@@ -301,11 +323,14 @@ static int observe_startup(mapped_test_point point, void *opaque)
     return result;
 }
 
-static int count_read(const uint8_t *data, size_t size, void *opaque)
+static mapped_status count_read(const plugin_api *api, const char *path, unsigned *calls)
 {
-    CHECK(size > 0 && data[0] == 'R');
-    ++*(unsigned *)opaque;
-    return MAPPED_OK;
+    mapped_status status;
+    PLUGIN_READ_SCOPE(api, path, status, {
+        CHECK(mapped_size > 0 && mapped_data[0] == 'R');
+        ++*calls;
+    });
+    return status;
 }
 
 static startup_case parse_startup_case(const char *name)
@@ -353,12 +378,12 @@ static void prepare_startup(const plugin_api *first, const plugin_api *second,
     second->hook(observe_startup, &probes[1]);
     if (test == RETRY_START) {
         unsigned calls = 0;
-        CHECK(first->read(path, count_read, &calls) == MAPPED_ERR_IO && calls == 0);
-        CHECK(first->read(path, count_read, &calls) == MAPPED_OK && calls == 1);
+        CHECK(count_read(first, path, &calls) == MAPPED_ERR_IO && calls == 0);
+        CHECK(count_read(first, path, &calls) == MAPPED_OK && calls == 1);
     }
     if (test == LISTENER_FAILURE || test == DELAYED_JOIN || test == DELAYED_ACCEPT) {
         unsigned calls = 0;
-        CHECK(first->read(path, count_read, &calls) == MAPPED_OK && calls == 1);
+        CHECK(count_read(first, path, &calls) == MAPPED_OK && calls == 1);
     }
     if (test == LISTENER_FAILURE) {
         lock_gate();
@@ -376,16 +401,6 @@ typedef struct {
     uintptr_t address;
 } reader_job;
 
-static int read_together(const uint8_t *data, size_t size, void *opaque)
-{
-    static unsigned arrived;
-    reader_job *job = opaque;
-    CHECK(size != 0 && data[0] == 'R');
-    job->address = (uintptr_t)data;
-    wait_for_both(&arrived);
-    return MAPPED_OK;
-}
-
 #if defined(_WIN32)
 static DWORD WINAPI first_call(void *opaque)
 #else
@@ -393,9 +408,15 @@ static void *first_call(void *opaque)
 #endif
 {
     static unsigned ready;
+    static unsigned arrived;
     reader_job *job = opaque;
     wait_for_both(&ready);
-    const int status = job->api->read(job->path, read_together, job);
+    mapped_status status;
+    PLUGIN_READ_SCOPE(job->api, job->path, status, {
+        CHECK(mapped_size != 0 && mapped_data[0] == 'R');
+        job->address = (uintptr_t)mapped_data;
+        wait_for_both(&arrived);
+    });
     if (status != MAPPED_OK) {
         fprintf(stderr, "joining read returned %d\n", status);
     }
@@ -431,26 +452,27 @@ static size_t page_size(void)
 #endif
 }
 
-static int cause_mapping_fault(const uint8_t *data, size_t size, void *opaque)
+static void cause_mapping_fault(const uint8_t *data, size_t size, const int *fd)
 {
 #if defined(_WIN32)
-    (void)opaque;
+    (void)fd;
     const ULONG_PTR parameters[] = {0, (ULONG_PTR)(data + size - 1), ERROR_READ_FAULT};
     RaiseException(EXCEPTION_IN_PAGE_ERROR, 0, 3, parameters);
 #else
-    const int fd = *(const int *)opaque;
-    CHECK(ftruncate(fd, (off_t)(size / 3)) == 0);
+    CHECK(ftruncate(*fd, (off_t)(size / 3)) == 0);
     const uint8_t byte = *(const volatile uint8_t *)(data + size - 1);
     (void)byte;
 #endif
     CHECK(0);
-    return 0;
 }
 
-static int check_write(const uint8_t *data, size_t size, void *opaque)
+static void check_write(const plugin_api *api, const char *path, size_t size)
 {
-    CHECK(size == *(const size_t *)opaque && data[0] == 'Z' && data[1] == 'Y');
-    return MAPPED_OK;
+    mapped_status status;
+    PLUGIN_READ_SCOPE(api, path, status, {
+        CHECK(mapped_size == size && mapped_data[0] == 'Z' && mapped_data[1] == 'Y');
+    });
+    CHECK(status == MAPPED_OK);
 }
 
 int main(int argc, char **argv)
@@ -459,7 +481,7 @@ int main(int argc, char **argv)
     module_handle modules[3];
     const plugin_api *first = load_plugin(argv[1], &modules[0]);
     const plugin_api *second = load_plugin(argv[2], &modules[1]);
-    CHECK(first->read != second->read);
+    CHECK(first->read_enter != second->read_enter);
 
     const size_t page = page_size();
     char path[80];
@@ -503,14 +525,21 @@ int main(int argc, char **argv)
 #endif
 
 #if defined(_WIN32)
-    CHECK(first->read(path, cause_mapping_fault, NULL) == MAPPED_ERR_MAPPING_FAULT);
+    const int *fault_file = NULL;
     const size_t expected_size = 3 * page;
 #else
-    int fd = open(path, O_RDWR);
+    const int fd = open(path, O_RDWR);
     CHECK(fd >= 0);
-    CHECK(first->read(path, cause_mapping_fault, &fd) == MAPPED_ERR_MAPPING_FAULT);
-    CHECK(close(fd) == 0);
+    const int *fault_file = &fd;
     const size_t expected_size = page;
+#endif
+    mapped_status read_status;
+    PLUGIN_READ_SCOPE(first, path, read_status, {
+        cause_mapping_fault(mapped_data, mapped_size, fault_file);
+    });
+    CHECK(read_status == MAPPED_ERR_MAPPING_FAULT);
+#if !defined(_WIN32)
+    CHECK(close(fd) == 0);
 #endif
     const uint8_t update = 'Z';
     CHECK(first->begin(path) == MAPPED_OK);
@@ -532,15 +561,14 @@ int main(int argc, char **argv)
 #endif
     CHECK(third->write(0, &update, 1) == MAPPED_OK);
     CHECK(third->end() == MAPPED_OK);
-    size_t size = expected_size;
-    CHECK(third->read(path, check_write, &size) == MAPPED_OK);
+    check_write(third, path, expected_size);
 #if defined(MAPPED_FILE_IO_TEST_HOOKS)
     CHECK(probes[2].discoveries == 1 && probes[2].starts == 0);
 #endif
     first = load_plugin(argv[1], &modules[0]);
     second = load_plugin(argv[2], &modules[1]);
-    CHECK(first->read(path, check_write, &size) == MAPPED_OK);
-    CHECK(second->read(path, check_write, &size) == MAPPED_OK);
+    check_write(first, path, expected_size);
+    check_write(second, path, expected_size);
     unload_plugin(modules[0]);
     unload_plugin(modules[1]);
     unload_plugin(modules[2]);

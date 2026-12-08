@@ -30,8 +30,4 @@ typedef enum {
  * I/O a positive value limits this attempt to that many bytes. */
 int mapped_test_hook(mapped_test_point point, const void *address, size_t size);
 
-#if defined(_WIN32)
-int mapped_test_guarded_call(const uint8_t *data, size_t size, mapped_read_callback callback, void *args);
-#endif
-
 #endif

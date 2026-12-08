@@ -67,7 +67,7 @@ typedef HANDLE file_handle;
 typedef FILE_ID_INFO file_identity;
 typedef CONDITION_VARIABLE condition;
 static SRWLOCK pool_mutex = SRWLOCK_INIT;
-static __declspec(thread) bool inside_callback;
+static __declspec(thread) bool inside_read_scope;
 static __declspec(thread) write_session *active_session;
 #define INVALID_FILE INVALID_HANDLE_VALUE
 
@@ -186,7 +186,7 @@ typedef struct {
 } file_identity;
 typedef pthread_cond_t condition;
 static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local bool inside_callback;
+static _Thread_local bool inside_read_scope;
 static _Thread_local write_session *active_session;
 #define INVALID_FILE (-1)
 
@@ -262,6 +262,8 @@ static bool remove_view(const uint8_t *data, size_t size)
 
 // Mapped-memory fault protection
 
+typedef int (*guarded_operation)(const uint8_t *, size_t, void *);
+
 #if defined(_WIN32)
 static int exception_filter(const EXCEPTION_POINTERS *exception, const uint8_t *data, size_t size)
 {
@@ -280,32 +282,25 @@ static int reserve_guard(void) { return 0; }
 static void release_guard(int guard) { (void)guard; }
 
 static int guarded_call(int guard, const uint8_t *data, size_t size,
-                        mapped_read_callback callback, void *args)
+                        guarded_operation operation, void *args)
 {
     (void)guard;
     __try {
-        const int status = callback(data, size, args);
+        const int status = operation(data, size, args);
         return status >= 0 ? status : MAPPED_ERR_INVALID_ARGUMENT;
     } __except (exception_filter(GetExceptionInformation(), data, size)) {
         return MAPPED_ERR_MAPPING_FAULT;
     }
 }
-#if defined(MAPPED_FILE_IO_TEST_HOOKS)
-int mapped_test_guarded_call(const uint8_t *data, size_t size, mapped_read_callback callback, void *args)
+int mapped_read_scope_filter(const EXCEPTION_POINTERS *exception,
+                             const mapped_read_scope_state *scope)
 {
-    return guarded_call(0, data, size, callback, args);
+    return exception_filter(exception, scope->checkpoint.data, scope->checkpoint.size);
 }
-#endif
 #else
 typedef struct {
-    sigjmp_buf jump;
-    const uint8_t *data;
-    size_t size;
-} checkpoint;
-
-typedef struct {
     _Atomic(pthread_t) owner;
-    _Atomic(checkpoint *) context;
+    _Atomic(mapped_read_checkpoint *) context;
 } checkpoint_slot;
 
 static checkpoint_slot checkpoints[checkpoint_count];
@@ -381,7 +376,7 @@ static void sigbus_handler(int signal_number, siginfo_t *info, void *context)
         for (size_t index = 0; index < checkpoint_count; ++index) {
             checkpoint_slot *slot = &checkpoints[index];
             if (atomic_load(&slot->owner) == thread) {
-                checkpoint *current = atomic_load(&slot->context);
+                mapped_read_checkpoint *current = atomic_load(&slot->context);
                 if (current) {
                     const uintptr_t base = (uintptr_t)current->data;
                     if (address >= base && address - base < current->size) {
@@ -463,18 +458,19 @@ static int reserve_guard(void)
 
 static void release_guard(int guard)
 {
+    atomic_store(&checkpoints[guard].context, NULL);
     atomic_store(&checkpoints[guard].owner, (pthread_t)0);
 }
 
 static int guarded_call(int guard, const uint8_t *data, size_t size,
-                        mapped_read_callback callback, void *args)
+                        guarded_operation operation, void *args)
 {
     checkpoint_slot *slot = &checkpoints[guard];
-    checkpoint current = {.data = data, .size = size};
+    mapped_read_checkpoint current = {.data = data, .size = size};
     int status;
     if (sigsetjmp(current.jump, 1) == 0) {
         atomic_store(&slot->context, &current);
-        const int result = callback(data, size, args);
+        const int result = operation(data, size, args);
         status = result >= 0 ? result : MAPPED_ERR_INVALID_ARGUMENT;
     } else {
         status = MAPPED_ERR_MAPPING_FAULT;
@@ -909,12 +905,12 @@ static int finish_view(file_entry *file, int status)
     return status;
 }
 
-static int owner_read(const char *path, mapped_read_callback callback, void *args)
+static int owner_read_begin(const char *path, mapped_read_scope_state *scope)
 {
-    if (!path || !path[0] || !callback) {
+    if (!path || !path[0]) {
         return MAPPED_ERR_INVALID_ARGUMENT;
     }
-    if (inside_callback || active_session) {
+    if (inside_read_scope || active_session) {
         return MAPPED_ERR_REENTRANT;
     }
 
@@ -953,14 +949,16 @@ static int owner_read(const char *path, mapped_read_callback callback, void *arg
         }
         if (status == MAPPED_OK) {
             const int guard = reserve_guard();
-            status = guard;
             if (guard >= 0) {
-                inside_callback = true;
-                status = guarded_call(guard, data, size, callback, args);
-                inside_callback = false;
-                release_guard(guard);
+                scope->checkpoint.data = data;
+                scope->checkpoint.size = size;
+                scope->file = file;
+                scope->lease = lease;
+                scope->guard = guard;
+                inside_read_scope = true;
+                return MAPPED_OK;
             }
-            status = finish_view(file, status);
+            status = finish_view(file, guard);
         }
         const int cleanup = unlock_read(file, lease);
         release_read(file);
@@ -974,6 +972,26 @@ static int owner_read(const char *path, mapped_read_callback callback, void *arg
 
     release_file(file);
     return status;
+}
+
+#if !defined(_WIN32)
+static const uint8_t *owner_read_arm(mapped_read_scope_state *scope)
+{
+    atomic_store(&checkpoints[scope->guard].context, &scope->checkpoint);
+    return scope->checkpoint.data;
+}
+#endif
+
+static int owner_read_end(mapped_read_scope_state *scope)
+{
+    file_entry *file = scope->file;
+    release_guard(scope->guard);
+    inside_read_scope = false;
+    const int status = finish_view(file, scope->result);
+    const int cleanup = unlock_read(file, scope->lease);
+    release_read(file);
+    release_file(file);
+    return status == MAPPED_OK ? cleanup : status;
 }
 
 // Write operations
@@ -1605,7 +1623,7 @@ static int owner_atomic_write(const char *path, int64_t offset, const uint8_t *d
     if (!path || !path[0] || !valid_edit(&edit)) {
         return MAPPED_ERR_INVALID_ARGUMENT;
     }
-    if (inside_callback || active_session) {
+    if (inside_read_scope || active_session) {
         return MAPPED_ERR_REENTRANT;
     }
     if (size == 0) {
@@ -1626,7 +1644,7 @@ static int owner_write_begin(const char *path)
     if (!path || !path[0]) {
         return MAPPED_ERR_INVALID_ARGUMENT;
     }
-    if (inside_callback || active_session) {
+    if (inside_read_scope || active_session) {
         return MAPPED_ERR_REENTRANT;
     }
 
@@ -1696,7 +1714,11 @@ static int owner_write_end(void)
 // Process-wide dispatcher and first-use discovery
 
 typedef struct {
-    int (*read)(const char *, mapped_read_callback, void *);
+    int (*read_begin)(const char *, mapped_read_scope_state *);
+    int (*read_end)(mapped_read_scope_state *);
+#if !defined(_WIN32)
+    const uint8_t *(*read_arm)(mapped_read_scope_state *);
+#endif
     int (*write_begin)(const char *);
     int (*write)(int64_t, const uint8_t *, size_t);
     int (*insert)(int64_t, const uint8_t *, size_t);
@@ -1708,7 +1730,11 @@ typedef struct {
 // The endpoint name identifies this table layout. Each image has a table,
 // but only the image that owns the endpoint serves its table and runs I/O.
 static const mapped_dispatcher local_dispatcher = {
-    owner_read, owner_write_begin, owner_write, owner_insert, owner_erase,
+    owner_read_begin, owner_read_end,
+#if !defined(_WIN32)
+    owner_read_arm,
+#endif
+    owner_write_begin, owner_write, owner_insert, owner_erase,
     owner_write_end, owner_atomic_write
 };
 
@@ -1786,7 +1812,7 @@ static const mapped_dispatcher *discover_dispatcher(void)
     (void)TEST_HOOK(TEST_DISCOVER, NULL, 0);
     wchar_t name[80];
     const DWORD pid = GetCurrentProcessId();
-    if (swprintf(name, sizeof(name) / sizeof(name[0]), L"\\\\.\\pipe\\mapped-file-io-c-v1-%lu",
+    if (swprintf(name, sizeof(name) / sizeof(name[0]), L"\\\\.\\pipe\\mapped-file-io-c-v2-%lu",
                  (unsigned long)pid) < 0) {
         return NULL;
     }
@@ -1875,7 +1901,7 @@ static socklen_t dispatcher_address(struct sockaddr_un *address)
         size != sizeof(process)) {
         return 0;
     }
-    const int written = snprintf(address->sun_path, sizeof(address->sun_path), "%smfio-v1-%x-%llx-%lx",
+    const int written = snprintf(address->sun_path, sizeof(address->sun_path), "%smfio-v2-%x-%llx-%lx",
                                  temporary, (unsigned)getpid(),
                                  (unsigned long long)process.kp_proc.p_starttime.tv_sec,
                                  (unsigned long)process.kp_proc.p_starttime.tv_usec);
@@ -1887,7 +1913,7 @@ static socklen_t dispatcher_address(struct sockaddr_un *address)
     return used;
 #else
     const int written = snprintf(address->sun_path + 1, sizeof(address->sun_path) - 1,
-                                 "mapped-file-io-c-v1-%ld", (long)getpid());
+                                 "mapped-file-io-c-v2-%ld", (long)getpid());
     if (written < 0 || (size_t)written >= sizeof(address->sun_path) - 1) {
         return 0;
     }
@@ -2155,11 +2181,36 @@ static const mapped_dispatcher *get_dispatcher(void)
 
 // Public API
 
-int mapped_read(const char *path, mapped_read_callback callback, void *args)
+mapped_read_scope_state *mapped_read_scope_enter(const char *path, mapped_status *status,
+                                                mapped_read_scope_state *scope)
 {
     const mapped_dispatcher *dispatcher = get_dispatcher();
-    return dispatcher ? dispatcher->read(path, callback, args) : MAPPED_ERR_IO;
+    const int result = dispatcher ? dispatcher->read_begin(path, scope) : MAPPED_ERR_IO;
+    if (result != MAPPED_OK) {
+        *status = (mapped_status)result;
+        return NULL;
+    }
+    scope->output = status;
+#if defined(_WIN32)
+    scope->result = MAPPED_OK;
+#else
+    // A fault skips the loop increment that records normal completion.
+    scope->result = MAPPED_ERR_MAPPING_FAULT;
+#endif
+    return scope;
 }
+
+void mapped_read_scope_leave(mapped_read_scope_state *scope)
+{
+    *scope->output = (mapped_status)get_dispatcher()->read_end(scope);
+}
+
+#if !defined(_WIN32)
+const uint8_t *mapped_read_scope_arm(mapped_read_scope_state *scope)
+{
+    return get_dispatcher()->read_arm(scope);
+}
+#endif
 
 int mapped_write_begin(const char *path)
 {
