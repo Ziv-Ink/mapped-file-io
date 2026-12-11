@@ -1,0 +1,45 @@
+param([Parameter(Mandatory)][string] $Probe)
+$ErrorActionPreference = 'Stop'
+$user = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+if (!$user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'The VHD test requires an elevated Windows session.'
+}
+
+$fixture = Join-Path ([IO.Path]::GetTempPath()) ("mapped-file-io-" + [guid]::NewGuid())
+$mount = Join-Path $fixture 'volume'
+$image = Join-Path $fixture 'test.vhd'
+$commands = Join-Path $fixture 'diskpart.txt'
+$null = New-Item -ItemType Directory -Path $mount -Force
+try {
+    @(
+        "create vdisk file=`"$image`" maximum=64 type=expandable"
+        "select vdisk file=`"$image`""
+        'attach vdisk'
+        'create partition primary'
+        'format fs=ntfs quick label=mfio_test'
+        "assign mount=`"$mount`""
+    ) | Set-Content -LiteralPath $commands -Encoding Default
+    diskpart.exe /s $commands
+    if ($LASTEXITCODE) { throw "DiskPart failed with exit code $LASTEXITCODE" }
+
+    $path = Join-Path $mount 'sample.bin'
+    $bytes = New-Object byte[] (8MB)
+    $bytes[4MB] = 65
+    [IO.File]::WriteAllBytes($path, $bytes)
+    # Start with a cold view so the target page needs backing I/O.
+    $null = Dismount-DiskImage -ImagePath $image
+    $null = Mount-DiskImage -ImagePath $image -NoDriveLetter
+    & $Probe $image $path
+    if ($LASTEXITCODE) { throw "Paging probe failed with exit code $LASTEXITCODE" }
+    if ([IO.File]::ReadAllBytes($path)[4MB] -ne 66) { throw 'Independent readback failed' }
+} finally {
+    if (Test-Path -LiteralPath $image) {
+        if ((Get-DiskImage -ImagePath $image).Attached) {
+            $null = Dismount-DiskImage -ImagePath $image
+        }
+        Remove-Item -LiteralPath $image
+    }
+    [IO.Directory]::Delete($mount)
+    Remove-Item -LiteralPath $commands
+    [IO.Directory]::Delete($fixture)
+}

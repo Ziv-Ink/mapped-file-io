@@ -1,10 +1,54 @@
 # Mapped File I/O
 
-A standalone C11 library for synchronous, path-based mapped file I/O. Read
-scopes borrow bytes on the calling thread. Multiple readers can share the same
-file, and a write session holds exclusive access until it ends.
+A C23 library for synchronous, path-based file access on Windows and POSIX.
+Include `mapped_file_io.h` and link the CMake target `mapped_file_io`. The
+process-wide pool shares mappings by file identity across participating plugins.
+Each file permits multiple readers or one writer. A queued writer has priority
+over new readers. Scopes cannot nest on the same thread.
+
+## Read and edit
+
+```c
+#include "mapped_file_io.h"
+
+mapped_file_status first_byte(const char *path, uint8_t *out)
+{
+    uint8_t value = 0;
+    MAPPED_FILE_READ(path, status, 1) {
+        value = size ? data[0] : 0;
+    } MAPPED_FILE_END();
+    if (status == MAPPED_FILE_OK) *out = value;
+    return status;
+}
+
+mapped_file_status replace_first_byte(const char *path, uint8_t value)
+{
+    MAPPED_FILE_WRITE(path, status) {
+        mapped_file_overwrite(0, &value, 1);
+    } MAPPED_FILE_END();
+    return status;
+}
+```
+
+A read lends `data` and `size` for the duration of the block. Check the final
+status before using its output. A write exposes `mapped_file_overwrite`,
+`mapped_file_insert`, and `mapped_file_erase` and flushes edits at scope exit.
+The optional third argument is the number of retries after a mapping fault.
+It defaults to zero. A retry reacquires the path and restarts the block.
+A write stops replaying once an edit may have changed the file.
+
+Use `mapped_file_atomic_overwrite` outside a scope for a patch that fits in
+one naturally aligned 4- or 8-byte word. `MAPPED_FILE_WRITE_UNCONFIRMED`
+means the store may have happened and the save could not be confirmed.
+See [the public header](mapped_file_io.h) for status codes, early returns,
+borrowed-pointer lifetimes, and signal requirements.
 
 ## Build and test
+
+Use a C23 compiler. On Windows use clang-cl with the Windows SDK and the
+MSVC build environment. CMake propagates the exception-handling options to
+callers. On POSIX the scope macros require compiler cleanup attributes and
+POSIX signal declarations.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -12,83 +56,18 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The default build produces a static library. Set `-DBUILD_SHARED_LIBS=ON`
-when configuring to build a shared library. Include
-[mapped_file_io.h](mapped_file_io.h) and link `c_mapped_file_io::c_mapped_file_io`.
+### Opt-in Windows in-page regression
 
-## Read and write scopes
+Run from an elevated x64 Visual Studio developer prompt with clang-cl, Ninja,
+Python, PowerShell, and an NTFS temporary directory.
 
-On POSIX, the read scope takes a trailing block. Compile strict-C callers with
-`_POSIX_C_SOURCE=200809L` or equivalent POSIX declarations enabled before
-including system headers so `<setjmp.h>` exposes the signal checkpoint API.
-
-```c
-mapped_status status;
-MAPPED_READ_SCOPE(path, status) {
-    inspect_bytes(mapped_data, mapped_size);
-}
+```bat
+cmake -S . -B build-vhd -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Release -DMAPPED_FILE_IO_TEST_VHD=ON
+cmake --build build-vhd
+ctest --test-dir build-vhd -L vhd -V --no-tests=error
 ```
 
-On Windows, put the block inside the macro call so MSVC can place its exception
-handler after the body.
-
-```c
-MAPPED_READ_SCOPE(path, status, {
-    inspect_bytes(mapped_data, mapped_size);
-});
-```
-
-The block runs at most once. An empty file supplies `NULL` and zero. Keep the
-borrowed pointer on the calling thread and inside the block. Discard read
-outputs on any error. A mapping fault can bypass cleanup within the block.
-
-```c
-MAPPED_WRITE_SCOPE(path, status) {
-    mapped_write(offset, bytes, size);
-}
-```
-
-The write block also supports `mapped_insert()` and `mapped_erase()`. Edits
-apply immediately. Ending the scope flushes pending changes and releases the
-locks. The status reports a setup or cleanup failure or the first edit error.
-Use `mapped_atomic_write()` for a separate atomic overwrite. The explicit
-`mapped_write_begin()` and `mapped_write_end()` functions also support sessions
-that span multiple calls.
-
-Check `status` after the block. Place returns, jumps out of the block, and
-other nonlocal exits after the scope so cleanup runs.
-
-## Shared dispatcher
-
-Plugins in the same process share one dispatcher, including when each plugin
-statically embeds its own copy of `mapped_file_io.c`. A plugin linked to a shared
-build can join the same dispatcher. Use copies built with the same dispatcher
-interface.
-
-On the first API call, a copy joins the existing dispatcher or claims its
-endpoint and becomes the owner. Linux, Android, and macOS use a named local
-socket. Windows uses a named pipe. The endpoint elects a single owner even
-when plugins make their first calls at the same time. It gives each joining
-copy the dispatcher's API address after checking that the peer belongs to the
-same process.
-
-Each copy caches that address. The listener serves discovery only. Reads and
-writes run on the calling thread and use the same mapping pool,
-file locks, and thread-local write sessions. On POSIX, the owner installs the
-SIGBUS handler on first protected use and shares one checkpoint registry.
-Windows uses scoped structured exception handling for mapped I/O faults.
-
-The owner's code remains loaded until process exit, even after the host
-releases its plugin handle. Make the first API call outside loader callbacks.
-In the child of a multithreaded POSIX process, call the library only after
-`exec`.
-
-## Verification
-
-The contract suite covers concurrent reads and writes, fault recovery, cache
-eviction, write failures, and dispatcher reuse across executables and plugins.
-It has run on Linux, native Windows with MSVC, and Android on a Supernote Nomad.
-
-The [macOS tests workflow](https://github.com/Ziv-Ink/mapped-file-io/actions/workflows/macos.yml)
-runs the CTest suite on Apple Silicon and Intel when changes are pushed to
-`main`. Use **Run workflow** to start another run manually.
+The test creates a disposable 64 MiB VHD, detaches and reattaches it while a
+read holds the old view, and observes a native in-page error at the accessed
+address. It checks that one retry reads the original byte and the same process
+can write and read the file again. The fixture removes the VHD after the run.

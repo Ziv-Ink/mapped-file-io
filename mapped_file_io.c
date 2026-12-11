@@ -1,38 +1,925 @@
+// Shared pool, admission and edit policy.
 #if defined(__linux__)
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #elif defined(__APPLE__)
 #define _DARWIN_C_SOURCE
-#elif defined(_WIN32)
+#elif defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0602
-#define WIN32_LEAN_AND_MEAN
 #endif
 
 #include "mapped_file_io.h"
-
-#include <stdbool.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(MAPPED_FILE_IO_TEST_HOOKS)
-#include "tests/test_hooks.h"
-#define TEST_HOOK(point, address, size) mapped_test_hook(point, address, size)
-#define TEST_FAILS(point, address, size) (TEST_HOOK(point, address, size) < 0)
-#else
-#define TEST_HOOK(point, address, size) 0
-#define TEST_FAILS(point, address, size) 0
+typedef struct {
+    uint64_t id[3];
+    size_t size;
+    int64_t seconds;
+    uint32_t fraction;
+} metadata;
+
+typedef struct binding {
+    struct binding *next;
+    uint64_t generation;
+    char path[];
+} binding;
+
+typedef struct wait_queue wait_queue;
+
+typedef struct entry {
+    struct entry *next;
+    metadata baseline;
+    intptr_t file;
+    uint8_t *bytes;
+    binding *paths;
+    wait_queue *waiters;
+    size_t readers;
+    uint64_t used;
+    bool writer, writable, retired, cached;
+} entry;
+
+static entry *directory;
+static uint64_t sequence;
+static thread_local struct {
+    entry *file;
+    char *path;
+    void *payload;
+    uint64_t generation;
+    uint32_t edit_error;
+    mapped_file_status failure;
+    bool write, dirty, fault, atomic_store_attempted;
+} active;
+
+// Native operations return zero on success or a saved native error.
+enum access_mode { attributes, readable, writable };
+static uint32_t path_key(const char *, char **);
+static uint32_t open_native(const char *, enum access_mode, intptr_t *, metadata *);
+static uint32_t inspect_path(const char *, metadata *);
+static void close_native(intptr_t);
+static uint32_t map_native(entry *);
+static uint32_t unmap_native(entry *);
+static uint32_t resize_native(entry *, size_t);
+static uint32_t flush_native(entry *);
+static void publish_range(const entry *);
+static void atomic_native(entry *, size_t, unsigned, const void *, size_t);
+static bool atomic_supported(unsigned);
+static uint32_t memory_error(void);
+static void restore_error(uint32_t);
+static void lock_directory(void);
+static void unlock_directory(void);
+static uint32_t wait_file(wait_queue **slot);
+static void wake_file(wait_queue *queue);
+static void release_queue(wait_queue *queue);
+static void disarm_native(void);
+
+#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+// Only the fault-injection test executable supplies these hooks.
+extern uint32_t mapped_file_test_flush_error(void);
+extern void mapped_file_test_after_flush(void);
+extern uint32_t mapped_file_test_resize_error(void);
+extern uint32_t mapped_file_test_remap_error(void);
 #endif
 
+static bool same_identity(const metadata *a, const metadata *b)
+{
+    return memcmp(a->id, b->id, sizeof a->id) == 0;
+}
+
+static bool same_time(const metadata *a, const metadata *b)
+{
+    return a->seconds == b->seconds && a->fraction == b->fraction;
+}
+
+static entry *identity_entry(const metadata *info)
+{
+    for (entry *e = directory; e; e = e->next)
+        if (same_identity(&e->baseline, info)) return e;
+    return nullptr;
+}
+
+static binding **path_link(entry *e, const char *path)
+{
+    binding **p = &e->paths;
+    while (*p && strcmp((*p)->path, path) != 0) p = &(*p)->next;
+    return p;
+}
+
+static entry *path_entry(const char *path)
+{
+    for (entry *e = directory; e; e = e->next)
+        if (!e->retired && *path_link(e, path)) return e;
+    return nullptr;
+}
+
+static bool bind_path(entry *e, const char *path)
+{
+    binding **p = path_link(e, path);
+    if (!*p) {
+        size_t size = strlen(path) + 1;
+        binding *b = malloc(sizeof(*b) + size);
+        if (!b) return false;
+        memcpy(b->path, path, size);
+        b->generation = ++sequence;
+        b->next = nullptr;
+        *p = b;
+    }
+    active.generation = (*p)->generation;
+    return true;
+}
+
+static void forget_path(entry *e)
+{
+    binding **p = path_link(e, active.path);
+    if (*p && (*p)->generation == active.generation) {
+        binding *old = *p;
+        *p = old->next;
+        free(old);
+    }
+}
+
+// Keep a tombstone in the directory during native teardown. An alias opening
+// concurrently waits for teardown before publishing another view of this ID.
+static void dispose_locked(entry *e)
+{
+    e->writer = e->retired = true;
+    e->cached = false;
+    unlock_directory();
+    unmap_native(e);
+    close_native(e->file);
+    lock_directory();
+    entry **link = &directory;
+    while (*link != e) link = &(*link)->next;
+    *link = e->next;
+    while (e->paths) {
+        binding *old = e->paths;
+        e->paths = old->next;
+        free(old);
+    }
+    wake_file(e->waiters);
+    release_queue(e->waiters);
+    free(e);
+}
+
+static void cache_locked(entry *e)
+{
+    if (e->cached || !e->baseline.size) return;
+    size_t count = 0;
+    entry *victim = nullptr;
+    for (entry *it = directory; it; it = it->next) {
+        if (!it->cached) continue;
+        ++count;
+        if (!it->readers && !it->writer && (!victim || it->used < victim->used)) victim = it;
+    }
+    if (count < 32 || victim) {
+        e->cached = true;
+        if (count >= 32) dispose_locked(victim);
+    }
+}
+
+static mapped_file_status validate(entry *e, const metadata *now, bool time, bool *stale)
+{
+    if (!same_identity(now, &e->baseline)) return MAPPED_FILE_CHANGED;
+    if (now->size != e->baseline.size || (time && !same_time(now, &e->baseline))) {
+        *stale = true;
+        return MAPPED_FILE_CHANGED;
+    }
+    return MAPPED_FILE_OK;
+}
+
+// Protected by the directory mutex. A queued writer's identity survives
+// entry retirement and path re-resolution until admission or failure.
+typedef struct waiting_writer {
+    struct waiting_writer *next;
+    uint64_t id[3];
+    wait_queue *readers;
+} waiting_writer;
+static waiting_writer *waiting_writers;
+
+static waiting_writer *writer_for(const uint64_t *id)
+{
+    for (waiting_writer *w = waiting_writers; w; w = w->next)
+        if (memcmp(w->id, id, sizeof w->id) == 0) return w;
+    return nullptr;
+}
+
+static mapped_file_status owner_begin(const char *path, bool write,
+                                      const uint8_t **bytes, size_t *length, uint32_t *error)
+{
+    if (active.file) return MAPPED_FILE_NESTED;
+    if (!path || !*path) return MAPPED_FILE_INVALID_ARGUMENT;
+    *error = path_key(path, &active.path);
+    if (*error) return MAPPED_FILE_IO_ERROR;
+    intptr_t opened = -1;
+    metadata info = {};
+    entry *e;
+    bool create = false, waited = false;
+    waiting_writer pending = {};
+    mapped_file_status status = MAPPED_FILE_OK;
+    lock_directory();
+    for (;;) {
+        e = path_entry(active.path);
+        if (!e && opened == -1) {
+            unlock_directory();
+            *error = open_native(active.path, write ? writable : readable, &opened, &info);
+            lock_directory();
+            if (*error) break;
+            continue;
+        }
+        if (!e) e = identity_entry(&info);
+        const uint64_t *id = e ? e->baseline.id : info.id;
+        if (waited && memcmp(pending.id, id, sizeof pending.id) != 0) {
+            status = MAPPED_FILE_CHANGED;
+            break;
+        }
+        waiting_writer *ahead = write ? nullptr : writer_for(id);
+        if (ahead || (e && (e->writer || e->retired || (write && e->readers)))) {
+            // Re-resolve after waking. Never retain an entry pointer over a wait.
+            if (write && !waited) {
+                memcpy(pending.id, id, sizeof pending.id);
+                pending.next = waiting_writers;
+                waiting_writers = &pending;
+                waited = true;
+            }
+            *error = wait_file(ahead ? &ahead->readers : &e->waiters);
+            if (*error) break;
+            if (opened != -1) {
+                unlock_directory();
+                close_native(opened);
+                opened = -1;
+                lock_directory();
+            }
+            continue;
+        }
+        if (!e) {
+            e = calloc(1, sizeof *e);
+            if (!e) { *error = memory_error(); break; }
+            e->file = opened;
+            opened = -1;
+            e->writable = write;
+            e->baseline = info;
+            e->next = directory;
+            directory = e;
+            create = true;
+        }
+        if (!bind_path(e, active.path)) {
+            *error = memory_error();
+            if (create) dispose_locked(e);
+            break;
+        }
+        e->writer = create || write;
+        if (!write) ++e->readers;
+        e->used = ++sequence;
+        active.file = e;
+        active.write = write;
+        break;
+    }
+    if (waited) {
+        waiting_writer **link = &waiting_writers;
+        while (*link != &pending) link = &(*link)->next;
+        *link = pending.next;
+        wake_file(pending.readers);
+        release_queue(pending.readers);
+    }
+    unlock_directory();
+    if (opened != -1) close_native(opened);
+    if (*error || status != MAPPED_FILE_OK) {
+        free(active.path);
+        active.path = nullptr;
+        return *error ? MAPPED_FILE_IO_ERROR : status;
+    }
+
+    bool stale = false;
+    if (write && !e->writable) {
+        intptr_t upgrade;
+        *error = open_native(active.path, writable, &upgrade, &info);
+        if (!*error) {
+            status = validate(e, &info, true, &stale);
+            if (status == MAPPED_FILE_OK) {
+                *error = unmap_native(e);
+                if (!*error) {
+                    close_native(e->file);
+                    e->file = upgrade;
+                    e->writable = true;
+                    upgrade = -1;
+                    *error = map_native(e);
+                }
+                stale = *error != 0;
+            }
+            if (upgrade != -1) close_native(upgrade);
+        }
+    } else if (write) {
+        *error = inspect_path(active.path, &info);
+        if (!*error) status = validate(e, &info, true, &stale);
+    }
+    if (create && !*error && status == MAPPED_FILE_OK) {
+        *error = map_native(e);
+        stale = *error != 0;
+    }
+
+    lock_directory();
+    if (*error || status != MAPPED_FILE_OK) {
+        forget_path(e);
+        e->retired |= stale || create;
+        if (!write) --e->readers;
+        e->writer = false;
+        if (!e->readers && (e->retired || !e->cached)) dispose_locked(e);
+        else wake_file(e->waiters);
+    } else {
+        cache_locked(e);
+        if (create && !write) { e->writer = false; wake_file(e->waiters); }
+        *bytes = e->bytes;
+        *length = e->baseline.size;
+    }
+    unlock_directory();
+    if (*error || status != MAPPED_FILE_OK) {
+        free(active.path);
+        memset(&active, 0, sizeof active);
+        return *error ? MAPPED_FILE_IO_ERROR : status;
+    }
+    return MAPPED_FILE_OK;
+}
+
+static mapped_file_status owner_end(mapped_file_status status, uint32_t *error)
+{
+    entry *e = active.file;
+    disarm_native();
+    metadata now = {};
+    bool stale = active.fault || active.edit_error;
+    bool forget = false;
+    if (status == MAPPED_FILE_OK && !active.fault) {
+        if (active.dirty) {
+#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+            *error = mapped_file_test_flush_error();
+            if (!*error)
+#endif
+                *error = flush_native(e);
+#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+            if (!*error) mapped_file_test_after_flush();
+#endif
+        }
+        if (*error) stale = true;
+        else {
+            *error = inspect_path(active.path, &now);
+            if (!*error) status = validate(e, &now, !active.dirty, &stale);
+            forget = *error || status == MAPPED_FILE_CHANGED;
+        }
+        if (*error) status = MAPPED_FILE_IO_ERROR;
+    }
+    lock_directory();
+    if (forget) forget_path(e);
+    e->retired |= stale;
+    if (active.write) {
+        if (active.dirty && !e->retired && status == MAPPED_FILE_OK) {
+            e->baseline.seconds = now.seconds;
+            e->baseline.fraction = now.fraction;
+            cache_locked(e);
+        }
+        e->writer = false;
+    } else --e->readers;
+    if (!e->writer && !e->readers && (e->retired || !e->cached || !e->baseline.size))
+        dispose_locked(e);
+    else if (!e->readers) wake_file(e->waiters);
+    unlock_directory();
+    if (active.failure && !active.fault) {
+        status = active.failure;
+        *error = active.edit_error;
+    }
+    if (active.atomic_store_attempted && (status != MAPPED_FILE_OK || active.fault))
+        status = MAPPED_FILE_WRITE_UNCONFIRMED;
+    free(active.payload);
+    free(active.path);
+    memset(&active, 0, sizeof active);
+    return status;
+}
+
+// A mapped load can fault while preparing the word. Keep the marker between
+// those reads and the single native store, including across signal recovery.
+static inline void mark_atomic_store(void)
+{
+    atomic_signal_fence(memory_order_seq_cst);
+    active.atomic_store_attempted = true;
+    atomic_signal_fence(memory_order_seq_cst);
+}
+
+enum edit_kind { overwrite, insert, erase, atomic_patch };
+
+static mapped_file_status owner_edit(enum edit_kind kind, uint64_t offset,
+                                     const void *source, size_t count)
+{
+    if (!active.write) return MAPPED_FILE_UNAVAILABLE;
+    if (active.failure) {
+        if (active.edit_error) restore_error(active.edit_error);
+        return active.failure;
+    }
+    entry *e = active.file;
+    size_t size = e->baseline.size;
+    if (offset > size || (kind != insert && count > size - offset) ||
+        (kind != erase && count && !source) ||
+        (kind == insert && count > (size_t)PTRDIFF_MAX - size))
+        return active.failure = MAPPED_FILE_INVALID_ARGUMENT;
+    if (!count) return MAPPED_FILE_OK;
+    size_t at = (size_t)offset;
+    if (kind == atomic_patch) {
+        bool fits = false;
+        for (unsigned width = 4; width <= 8; width *= 2) {
+            size_t start = at - at % width;
+            if (width > size - start || count > width - at % width) continue;
+            fits = true;
+            if (!atomic_supported(width)) continue;
+            active.dirty = true;
+            atomic_native(e, at, width, source, count);
+            return MAPPED_FILE_OK;
+        }
+        return active.failure = fits ? MAPPED_FILE_UNSUPPORTED : MAPPED_FILE_INVALID_ARGUMENT;
+    }
+    if (kind == overwrite) {
+        active.dirty = true;
+        memmove(e->bytes + at, source, count);
+        return MAPPED_FILE_OK;
+    }
+    size_t next_size;
+    if (kind == insert) {
+        active.payload = malloc(count);
+        if (!active.payload) { active.edit_error = memory_error(); goto failed; }
+        memcpy(active.payload, source, count);
+        next_size = size + count;
+    } else {
+        if (size - at > count) {
+            active.dirty = true;
+            memmove(e->bytes + at, e->bytes + at + count, size - at - count);
+        }
+        next_size = size - count;
+    }
+    publish_range(nullptr);
+    active.edit_error = unmap_native(e);
+#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+    if (!active.edit_error) active.edit_error = mapped_file_test_resize_error();
+#endif
+    if (!active.edit_error) active.edit_error = resize_native(e, next_size);
+    if (!active.edit_error) {
+        active.dirty = true;
+        e->baseline.size = next_size;
+#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+        active.edit_error = mapped_file_test_remap_error();
+        if (!active.edit_error)
+#endif
+            active.edit_error = map_native(e);
+    }
+    if (active.edit_error) goto failed;
+    publish_range(e);
+    if (kind == insert) {
+        memmove(e->bytes + at + count, e->bytes + at, size - at);
+        memcpy(e->bytes + at, active.payload, count);
+        free(active.payload);
+        active.payload = nullptr;
+    }
+    return MAPPED_FILE_OK;
+failed:
+    restore_error(active.edit_error);
+    return active.failure = MAPPED_FILE_IO_ERROR;
+}
+
+// Versioned private C ABI. A copy exposes only local forwarding functions;
+// allocation, admission, TLS and finalization all run inside the elected owner.
+typedef struct {
+    uint32_t version, size;
+    mapped_file_status (*begin)(const char *, bool, const uint8_t **, size_t *, uint32_t *);
+    mapped_file_status (*end)(mapped_file_status, uint32_t *);
+    mapped_file_status (*edit)(enum edit_kind, uint64_t, const void *, size_t);
+    bool (*arm)(void *);
+    mapped_file_status (*recover)(void);
+    int (*filter)(const void *);
+    bool (*nested)(void);
+    bool (*can_retry)(void);
+} mapped_dispatcher;
+static const mapped_dispatcher *get_dispatcher(void);
+static bool owner_can_retry(void) { return active.fault && !active.dirty && !active.failure; }
+static bool owner_nested(void) { return active.file != nullptr; }
+static bool owner_arm(void *);
+static mapped_file_status owner_recover(void);
+static int owner_filter(const void *);
+#ifndef MAPPED_FILE_TEST_ABI_VERSION
+enum { dispatcher_version = 1 };
+#else
+enum { dispatcher_version = MAPPED_FILE_TEST_ABI_VERSION };
+#endif
+static const mapped_dispatcher local_dispatcher = {
+    dispatcher_version, sizeof(mapped_dispatcher), owner_begin, owner_end, owner_edit,
+    owner_arm, owner_recover, owner_filter, owner_nested, owner_can_retry
+};
+
+static const mapped_dispatcher *compatible(const mapped_dispatcher *d)
+{
+    return d && d->version == dispatcher_version && d->size >= offsetof(mapped_dispatcher, can_retry) && d->begin && d->end &&
+        d->edit && d->arm && d->recover && d->filter && d->nested ? d : nullptr;
+}
+
+mapped_file_detail_lease mapped_file_detail_begin(const char *path, bool write,
+                                                 mapped_file_status *result)
+{
+    const mapped_dispatcher *d = get_dispatcher();
+    mapped_file_detail_lease lease = {.result = result};
+    uint32_t error = 0;
+    *result = d ? d->begin(path, write, &lease.bytes, &lease.length, &error) : MAPPED_FILE_UNAVAILABLE;
+    if (*result == MAPPED_FILE_OK) lease.owner = d;
+    if (error) restore_error(error);
+    return lease;
+}
+
+bool mapped_file_detail_can_retry(const mapped_file_detail_lease *lease)
+{
+    const mapped_dispatcher *d = lease->owner;
+    return d->size >= sizeof(*d) && d->can_retry && d->can_retry();
+}
+
+void mapped_file_detail_end(mapped_file_detail_lease *lease)
+{
+    const mapped_dispatcher *d = lease->owner;
+    if (!d) return;
+    uint32_t error = 0;
+    *lease->result = d->end(*lease->result, &error);
+    if (error) restore_error(error);
+}
+
+static mapped_file_status edit_call(enum edit_kind kind, size_t at, const void *src, size_t n)
+{
+    const mapped_dispatcher *d = get_dispatcher();
+    return d ? d->edit(kind, at, src, n) : MAPPED_FILE_UNAVAILABLE;
+}
+
+mapped_file_status mapped_file_overwrite(size_t at, const void *src, size_t n)
+{
+    return edit_call(overwrite, at, src, n);
+}
+
+mapped_file_status mapped_file_insert(size_t at, const void *src, size_t n)
+{
+    return edit_call(insert, at, src, n);
+}
+
+mapped_file_status mapped_file_erase(size_t at, size_t n)
+{
+    return edit_call(erase, at, nullptr, n);
+}
+
+mapped_file_status mapped_file_atomic_overwrite(const char *path, uint64_t at,
+                                               const void *src, size_t n)
+{
+    const mapped_dispatcher *d = get_dispatcher();
+    if (!d) return MAPPED_FILE_UNAVAILABLE;
+    if (d->nested()) return MAPPED_FILE_NESTED;
+    if (!n) return MAPPED_FILE_OK;
+    if (!src || n > 8) return MAPPED_FILE_INVALID_ARGUMENT;
+    MAPPED_FILE_WRITE(path, result) {
+        d->edit(atomic_patch, at, src, n);
+    } MAPPED_FILE_END();
+    return result;
+}
+
 #if defined(_WIN32)
+// Windows: native files, SEH and process owner discovery.
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <wchar.h>
+
+static SRWLOCK pool_mutex = SRWLOCK_INIT;
+struct wait_queue {
+    size_t refs;
+    CONDITION_VARIABLE condition;
+};
+static void lock_directory(void) { AcquireSRWLockExclusive(&pool_mutex); }
+static void unlock_directory(void) { ReleaseSRWLockExclusive(&pool_mutex); }
+static void release_queue(wait_queue *queue)
+{
+    if (queue && --queue->refs == 0) free(queue);
+}
+
+static uint32_t wait_file(wait_queue **slot)
+{
+    wait_queue *queue = *slot;
+    if (!queue) {
+        queue = malloc(sizeof *queue);
+        if (!queue) return ERROR_OUTOFMEMORY;
+        InitializeConditionVariable(&queue->condition);
+        queue->refs = 1;
+        *slot = queue;
+    }
+    // The directory entry can be evicted before this thread reacquires
+    // the mutex. Hold the condition itself alive across the wait.
+    ++queue->refs;
+    DWORD error = SleepConditionVariableSRW(&queue->condition, &pool_mutex, INFINITE, 0)
+        ? 0 : GetLastError();
+    release_queue(queue);
+    return error;
+}
+
+static void wake_file(wait_queue *queue)
+{
+    if (queue) WakeAllConditionVariable(&queue->condition);
+}
+
+static uint32_t memory_error(void) { return ERROR_OUTOFMEMORY; }
+static void restore_error(uint32_t error) { SetLastError(error); }
+static void close_native(intptr_t file) { CloseHandle((HANDLE)file); }
+
+static uint32_t wide_path(const char *path, wchar_t **wide)
+{
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, nullptr, 0);
+    if (!count) return GetLastError();
+    *wide = malloc((size_t)count * sizeof(wchar_t));
+    if (!*wide) return memory_error();
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, *wide, count)) return 0;
+    DWORD error = GetLastError();
+    free(*wide);
+    return error;
+}
+
+static uint32_t path_key(const char *path, char **key)
+{
+    wchar_t *wide;
+    DWORD error = wide_path(path, &wide);
+    if (error) return error;
+    DWORD cap = GetFullPathNameW(wide, 0, nullptr, nullptr);
+    wchar_t *full = cap ? malloc((size_t)cap * sizeof(*full)) : nullptr;
+    if (!cap) error = GetLastError();
+    else if (!full) error = memory_error();
+    else {
+        DWORD n = GetFullPathNameW(wide, cap, full, nullptr);
+        if (!n || n >= cap) error = n ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
+        else {
+            int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, nullptr, 0, nullptr, nullptr);
+            if (!length) error = GetLastError();
+            else if (!(*key = malloc((size_t)length))) error = memory_error();
+            else if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, *key, length, nullptr, nullptr)) {
+                error = GetLastError();
+                free(*key);
+                *key = nullptr;
+            }
+        }
+    }
+    free(full);
+    free(wide);
+    return error;
+}
+
+static uint32_t open_native(const char *path, enum access_mode mode, intptr_t *file, metadata *out)
+{
+    wchar_t *wide;
+    DWORD error = wide_path(path, &wide);
+    if (error) return error;
+    DWORD access = mode == attributes ? FILE_READ_ATTRIBUTES : GENERIC_READ;
+    if (mode == writable) access |= GENERIC_WRITE;
+    HANDLE h = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) error = GetLastError();
+    free(wide);
+    if (error) return error;
+    FILE_ID_INFO id;
+    BY_HANDLE_FILE_INFORMATION st;
+    if (!GetFileInformationByHandleEx(h, FileIdInfo, &id, sizeof id) ||
+        !GetFileInformationByHandle(h, &st)) error = GetLastError();
+    else if ((st.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || GetFileType(h) != FILE_TYPE_DISK)
+        error = ERROR_INVALID_DATA;
+    else {
+        uint64_t size = (uint64_t)st.nFileSizeHigh << 32 | st.nFileSizeLow;
+        if (size > PTRDIFF_MAX) error = ERROR_FILE_TOO_LARGE;
+        else {
+            *out = (metadata){.size = (size_t)size, .seconds = st.ftLastWriteTime.dwHighDateTime,
+                              .fraction = st.ftLastWriteTime.dwLowDateTime};
+            out->id[0] = id.VolumeSerialNumber;
+            memcpy(out->id + 1, id.FileId.Identifier, sizeof id.FileId.Identifier);
+            *file = (intptr_t)h;
+            return 0;
+        }
+    }
+    CloseHandle(h);
+    return error;
+}
+
+static uint32_t inspect_path(const char *path, metadata *out)
+{
+    intptr_t opened;
+    uint32_t error = open_native(path, attributes, &opened, out);
+    if (!error) close_native(opened);
+    return error;
+}
+
+static uint32_t map_native(entry *e)
+{
+    if (!e->baseline.size) return 0;
+    HANDLE section = CreateFileMappingW((HANDLE)e->file, nullptr, e->writable ? PAGE_READWRITE : PAGE_READONLY,
+                                        0, 0, nullptr);
+    if (!section) return GetLastError();
+    e->bytes = MapViewOfFile(section, e->writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, e->baseline.size);
+    DWORD error = e->bytes ? 0 : GetLastError();
+    CloseHandle(section); // The view keeps the section alive until unmap.
+    return error;
+}
+
+static uint32_t unmap_native(entry *e)
+{
+    if (e->bytes && !UnmapViewOfFile(e->bytes)) return GetLastError();
+    e->bytes = nullptr;
+    return 0;
+}
+
+static uint32_t resize_native(entry *e, size_t size)
+{
+    FILE_END_OF_FILE_INFO extent = {};
+    extent.EndOfFile.QuadPart = (LONGLONG)size;
+    return SetFileInformationByHandle((HANDLE)e->file, FileEndOfFileInfo, &extent, sizeof extent)
+        ? 0 : GetLastError();
+}
+
+static uint32_t flush_native(entry *e)
+{
+    if (e->bytes && !FlushViewOfFile(e->bytes, e->baseline.size)) return GetLastError();
+    FILETIME time;
+    GetSystemTimeAsFileTime(&time);
+    if (!SetFileTime((HANDLE)e->file, nullptr, nullptr, &time) || !FlushFileBuffers((HANDLE)e->file))
+        return GetLastError();
+    return 0;
+}
+
+static bool atomic_supported(unsigned width) { return width == 4 || sizeof(void *) == 8; }
+static void atomic_native(entry *e, size_t at, unsigned width, const void *src, size_t n)
+{
+    uint8_t *p = e->bytes + at - at % width;
+    if (width == 4) {
+        LONG word;
+        memcpy(&word, p, sizeof word);
+        memcpy((uint8_t *)&word + at % width, src, n);
+        mark_atomic_store();
+        InterlockedExchange((volatile LONG *)p, word);
+    } else {
+        LONG64 word;
+        memcpy(&word, p, sizeof word);
+        memcpy((uint8_t *)&word + at % width, src, n);
+        mark_atomic_store();
+        InterlockedExchange64((volatile LONG64 *)p, word);
+    }
+}
+
+static void publish_range(const entry *e) { (void)e; }
+static void disarm_native(void) {}
+static bool owner_arm(void *unused) { (void)unused; return true; }
+static mapped_file_status owner_recover(void) { return MAPPED_FILE_FAULT; }
+
+static int owner_filter(const void *exception)
+{
+    const EXCEPTION_RECORD *record = ((const EXCEPTION_POINTERS *)exception)->ExceptionRecord;
+    const entry *e = active.file;
+    if (record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR && record->NumberParameters >= 2 &&
+        e && e->bytes && record->ExceptionInformation[1] - (uintptr_t)e->bytes < e->baseline.size) {
+        active.fault = true;
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+    // An unrelated unwind may interrupt a write halfway through an edit.
+    if (active.write) active.fault = true;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+int mapped_file_detail_filter(const mapped_file_detail_lease *lease, const void *exception)
+{
+    const mapped_dispatcher *d = lease->owner;
+    return d->filter(exception);
+}
+
+enum { dispatcher_pipe_wait_ms = 5000 };
+static SRWLOCK discovery_mutex = SRWLOCK_INIT;
+static PVOID volatile cached_dispatcher;
+
+static DWORD WINAPI serve_dispatcher(void *context)
+{
+    const HANDLE pipe = context;
+    const DWORD pid = GetCurrentProcessId();
+    const mapped_dispatcher *reply = &local_dispatcher;
+    const DWORD reply_size = (DWORD)sizeof(reply);
+    for (;;) {
+        const BOOL connected = ConnectNamedPipe(pipe, nullptr);
+        const DWORD error = GetLastError();
+        if (!connected && error != ERROR_PIPE_CONNECTED) {
+            if (error == ERROR_INVALID_HANDLE) {
+                return 0;
+            }
+            if (!DisconnectNamedPipe(pipe) && GetLastError() != ERROR_PIPE_NOT_CONNECTED) {
+                Sleep(10);
+            }
+            continue;
+        }
+        ULONG peer;
+        DWORD written;
+        if (GetNamedPipeClientProcessId(pipe, &peer) && peer == pid &&
+            WriteFile(pipe, &reply, reply_size, &written, nullptr) && written == reply_size) {
+            // DisconnectNamedPipe discards unread bytes. A joining copy reads
+            // immediately, and the pipe cannot wait on a foreign process.
+            FlushFileBuffers(pipe);
+        }
+        DisconnectNamedPipe(pipe);
+    }
+}
+
+static const mapped_dispatcher *receive_dispatcher_pipe(HANDLE pipe, DWORD pid)
+{
+    ULONG peer;
+    DWORD received;
+    const mapped_dispatcher *result = nullptr;
+    const DWORD reply_size = (DWORD)sizeof(result);
+    if (!GetNamedPipeServerProcessId(pipe, &peer) || peer != pid ||
+        !ReadFile(pipe, &result, reply_size, &received, nullptr) || received != reply_size) {
+        return nullptr;
+    }
+    return result;
+}
+
+static bool start_dispatcher_pipe(HANDLE pipe)
+{
+    HMODULE image;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            (const wchar_t *)(const void *)&local_dispatcher, &image)) {
+        return false;
+    }
+    const HANDLE thread = CreateThread(nullptr, 0, serve_dispatcher, pipe, 0, nullptr);
+    if (!thread) {
+        return false;
+    }
+    CloseHandle(thread);
+    return true;
+}
+
+static const mapped_dispatcher *discover_dispatcher(void)
+{
+    wchar_t name[80];
+    const DWORD pid = GetCurrentProcessId();
+    if (swprintf(name, sizeof(name) / sizeof(name[0]), L"\\\\.\\pipe\\mapped-file-scope-%lu",
+                 (unsigned long)pid) < 0) {
+        return nullptr;
+    }
+
+    for (;;) {
+        HANDLE pipe = CreateFileW(name, GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                  SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) {
+            const mapped_dispatcher *result = receive_dispatcher_pipe(pipe, pid);
+            CloseHandle(pipe);
+            return result;
+        }
+
+        const DWORD open_error = GetLastError();
+        if (open_error == ERROR_PIPE_BUSY) {
+            if (!WaitNamedPipeW(name, dispatcher_pipe_wait_ms) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+                return nullptr;
+            }
+            continue;
+        }
+        if (open_error != ERROR_FILE_NOT_FOUND) {
+            return nullptr;
+        }
+
+        pipe = CreateNamedPipeW(name, PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1,
+                                (DWORD)sizeof(const mapped_dispatcher *), 0, 0, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            const DWORD create_error = GetLastError();
+            if ((create_error == ERROR_ACCESS_DENIED || create_error == ERROR_PIPE_BUSY) &&
+                WaitNamedPipeW(name, dispatcher_pipe_wait_ms)) {
+                continue;
+            }
+            return nullptr;
+        }
+
+        if (start_dispatcher_pipe(pipe)) {
+            return &local_dispatcher;
+        }
+        CloseHandle(pipe);
+        return nullptr;
+    }
+}
+
+static const mapped_dispatcher *get_dispatcher(void)
+{
+    const mapped_dispatcher *result = InterlockedCompareExchangePointer(&cached_dispatcher, nullptr, nullptr);
+    if (!result) {
+        AcquireSRWLockExclusive(&discovery_mutex);
+        result = InterlockedCompareExchangePointer(&cached_dispatcher, nullptr, nullptr);
+        if (!result) {
+            result = compatible(discover_dispatcher());
+            InterlockedExchangePointer(&cached_dispatcher, (void *)result);
+        }
+        ReleaseSRWLockExclusive(&discovery_mutex);
+    }
+    return result;
+}
+
 #else
+// POSIX: native files, synchronous SIGBUS checkpoints and local socket owner.
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
@@ -51,268 +938,213 @@
 #else
 #include <sys/auxv.h>
 #endif
-#if defined(__ANDROID__)
-#include <elf.h>
-#endif
-#endif
 
-enum { cache_size = 10, checkpoint_count = 32 };
-
-typedef struct write_session write_session;
-
-// Native file, mapping, and synchronization primitives
-
-#if defined(_WIN32)
-typedef HANDLE file_handle;
-typedef FILE_ID_INFO file_identity;
-typedef CONDITION_VARIABLE condition;
-static SRWLOCK pool_mutex = SRWLOCK_INIT;
-static __declspec(thread) bool inside_read_scope;
-static __declspec(thread) write_session *active_session;
-#define INVALID_FILE INVALID_HANDLE_VALUE
-
-static void lock_pool(void) { AcquireSRWLockExclusive(&pool_mutex); }
-static void unlock_pool(void) { ReleaseSRWLockExclusive(&pool_mutex); }
-static bool init_condition(condition *value) { InitializeConditionVariable(value); return true; }
-static void wait_pool(condition *value) { SleepConditionVariableSRW(value, &pool_mutex, INFINITE, 0); }
-static void notify_pool(condition *value) { WakeAllConditionVariable(value); }
-static void close_file(file_handle file) { CloseHandle(file); }
-
-static bool same_file(const file_identity *left, const file_identity *right)
-{
-    return left->VolumeSerialNumber == right->VolumeSerialNumber &&
-           memcmp(left->FileId.Identifier, right->FileId.Identifier,
-                  sizeof(left->FileId.Identifier)) == 0;
-}
-
-static int open_windows_file(const char *path, DWORD access, DWORD flags,
-                             file_handle *file, file_identity *identity)
-{
-    const bool checking_identity = access == FILE_READ_ATTRIBUTES;
-    const int open_failure = checking_identity ? MAPPED_ERR_IO : MAPPED_ERR_OPEN;
-    const int wrong_file = checking_identity ? MAPPED_ERR_FILE_CHANGED : MAPPED_ERR_OPEN;
-    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-    if (length <= 0) {
-        return MAPPED_ERR_INVALID_ARGUMENT;
-    }
-    wchar_t *wide = malloc((size_t)length * sizeof(*wide));
-    if (!wide) {
-        return MAPPED_ERR_IO;
-    }
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, length)) {
-        free(wide);
-        return MAPPED_ERR_INVALID_ARGUMENT;
-    }
-    const DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    HANDLE opened = CreateFileW(wide, access, sharing, NULL, OPEN_EXISTING, flags, NULL);
-    const DWORD error = opened == INVALID_FILE ? GetLastError() : ERROR_SUCCESS;
-    free(wide);
-    if (opened == INVALID_FILE) {
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ||
-            error == ERROR_DIRECTORY) {
-            return wrong_file;
-        }
-        return open_failure;
-    }
-    BY_HANDLE_FILE_INFORMATION info;
-    if (GetFileType(opened) != FILE_TYPE_DISK) {
-        close_file(opened);
-        return wrong_file;
-    }
-    if (!GetFileInformationByHandle(opened, &info)) {
-        close_file(opened);
-        return open_failure;
-    }
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        close_file(opened);
-        return wrong_file;
-    }
-    if (!GetFileInformationByHandleEx(opened, FileIdInfo, identity, sizeof(*identity))) {
-        close_file(opened);
-        return open_failure;
-    }
-    *file = opened;
-    return MAPPED_OK;
-}
-
-static int open_file(const char *path, bool write, file_handle *file, file_identity *identity)
-{
-    const DWORD access = write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ;
-    const DWORD flags = write ? FILE_FLAG_OVERLAPPED : 0;
-    return open_windows_file(path, access, flags, file, identity);
-}
-
-static bool file_size(file_handle file, int64_t *size)
-{
-    LARGE_INTEGER extent;
-    if (!GetFileSizeEx(file, &extent) || extent.QuadPart < 0) {
-        return false;
-    }
-    *size = extent.QuadPart;
-    return true;
-}
-
-static void *map_region(file_handle file, int64_t offset, size_t size, bool write)
-{
-    if (TEST_FAILS(TEST_MAP, NULL, write)) {
-        return NULL;
-    }
-    HANDLE section = CreateFileMappingW(file, NULL, write ? PAGE_READWRITE : PAGE_READONLY,
-                                        0, 0, NULL);
-    if (!section) {
-        return NULL;
-    }
-    const uint64_t start = (uint64_t)offset;
-    void *data = MapViewOfFile(section, write ? FILE_MAP_WRITE : FILE_MAP_READ,
-                               (DWORD)(start >> 32), (DWORD)start, size);
-    CloseHandle(section);
-    return data;
-}
-
-static bool remove_view(const uint8_t *data, size_t size)
-{
-    (void)size;
-    if (data && TEST_FAILS(TEST_UNMAP, data, size)) {
-        return false;
-    }
-    return !data || UnmapViewOfFile(data);
-}
-
-#else
-typedef int file_handle;
-typedef struct {
-    dev_t device;
-    ino_t inode;
-} file_identity;
-typedef pthread_cond_t condition;
 static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local bool inside_read_scope;
-static _Thread_local write_session *active_session;
-#define INVALID_FILE (-1)
-
-static void lock_pool(void) { pthread_mutex_lock(&pool_mutex); }
-static void unlock_pool(void) { pthread_mutex_unlock(&pool_mutex); }
-static bool init_condition(condition *value) { return pthread_cond_init(value, NULL) == 0; }
-static void wait_pool(condition *value) { pthread_cond_wait(value, &pool_mutex); }
-static void notify_pool(condition *value) { pthread_cond_broadcast(value); }
-static void close_file(file_handle file) { close(file); }
-
-static bool same_file(const file_identity *left, const file_identity *right)
+struct wait_queue {
+    size_t refs;
+    pthread_cond_t condition;
+};
+static void lock_directory(void) { pthread_mutex_lock(&pool_mutex); }
+static void unlock_directory(void) { pthread_mutex_unlock(&pool_mutex); }
+static void release_queue(wait_queue *queue)
 {
-    return left->device == right->device && left->inode == right->inode;
-}
-
-static bool file_stat(file_handle file, struct stat *info)
-{
-    int result;
-    do {
-        result = fstat(file, info);
-    } while (result < 0 && errno == EINTR);
-    return result == 0;
-}
-
-static int open_file(const char *path, bool write, file_handle *file, file_identity *identity)
-{
-    int opened;
-    do {
-        opened = open(path, (write ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NONBLOCK);
-    } while (opened < 0 && errno == EINTR);
-    if (opened < 0) {
-        return MAPPED_ERR_OPEN;
+    if (queue && --queue->refs == 0) {
+        pthread_cond_destroy(&queue->condition);
+        free(queue);
     }
-    struct stat info;
-    if (!file_stat(opened, &info) || !S_ISREG(info.st_mode)) {
-        close_file(opened);
-        return MAPPED_ERR_OPEN;
-    }
-    *identity = (file_identity){info.st_dev, info.st_ino};
-    *file = opened;
-    return MAPPED_OK;
 }
 
-static bool file_size(file_handle file, int64_t *size)
+static uint32_t wait_file(wait_queue **slot)
 {
-    struct stat info;
-    if (!file_stat(file, &info) || info.st_size < 0) {
-        return false;
-    }
-    *size = info.st_size;
-    return true;
-}
-
-static void *map_region(file_handle file, int64_t offset, size_t size, bool write)
-{
-    if (TEST_FAILS(TEST_MAP, NULL, write)) {
-        return NULL;
-    }
-    const int protection = write ? PROT_READ | PROT_WRITE : PROT_READ;
-    void *address = mmap(NULL, size, protection, MAP_SHARED, file, (off_t)offset);
-    return address == MAP_FAILED ? NULL : address;
-}
-
-static bool remove_view(const uint8_t *data, size_t size)
-{
-    if (data && TEST_FAILS(TEST_UNMAP, data, size)) {
-        return false;
-    }
-    return !data || munmap((void *)data, size) == 0;
-}
-
-#endif
-
-// Mapped-memory fault protection
-
-typedef int (*guarded_operation)(const uint8_t *, size_t, void *);
-
-#if defined(_WIN32)
-static int exception_filter(const EXCEPTION_POINTERS *exception, const uint8_t *data, size_t size)
-{
-    const EXCEPTION_RECORD *record = exception->ExceptionRecord;
-    if (record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR && record->NumberParameters >= 2) {
-        const uintptr_t address = record->ExceptionInformation[1];
-        const uintptr_t base = (uintptr_t)data;
-        if (address >= base && address - base < size) {
-            return EXCEPTION_EXECUTE_HANDLER;
+    wait_queue *queue = *slot;
+    if (!queue) {
+        queue = malloc(sizeof *queue);
+        if (!queue) return ENOMEM;
+        int error = pthread_cond_init(&queue->condition, nullptr);
+        if (error) {
+            free(queue);
+            return (uint32_t)error;
         }
+        queue->refs = 1;
+        *slot = queue;
     }
-    return EXCEPTION_CONTINUE_SEARCH;
+    // The queue can outlive an evicted entry until the last waiter wakes.
+    ++queue->refs;
+    int error = pthread_cond_wait(&queue->condition, &pool_mutex);
+    release_queue(queue);
+    return (uint32_t)error;
 }
 
-static int reserve_guard(void) { return 0; }
-static void release_guard(int guard) { (void)guard; }
+static void wake_file(wait_queue *queue)
+{
+    if (queue) pthread_cond_broadcast(&queue->condition);
+}
 
-static int guarded_call(int guard, const uint8_t *data, size_t size,
-                        guarded_operation operation, void *args)
+static uint32_t memory_error(void) { return ENOMEM; }
+static void restore_error(uint32_t error) { errno = (int)error; }
+static void close_native(intptr_t file) { close((int)file); }
+
+static uint32_t path_key(const char *path, char **key)
 {
-    (void)guard;
-    __try {
-        const int status = operation(data, size, args);
-        return status >= 0 ? status : MAPPED_ERR_INVALID_ARGUMENT;
-    } __except (exception_filter(GetExceptionInformation(), data, size)) {
-        return MAPPED_ERR_MAPPING_FAULT;
+    if (*path == '/') {
+        *key = strdup(path);
+        return *key ? 0 : ENOMEM;
     }
+    char *cwd = getcwd(nullptr, 0);
+    if (!cwd) return errno;
+    size_t dir = strlen(cwd), name = strlen(path);
+    *key = malloc(dir + 1 + name + 1);
+    if (*key) {
+        memcpy(*key, cwd, dir);
+        (*key)[dir] = '/';
+        memcpy(*key + dir + 1, path, name + 1);
+    }
+    free(cwd);
+    return *key ? 0 : ENOMEM;
 }
-int mapped_read_scope_filter(const EXCEPTION_POINTERS *exception,
-                             const mapped_read_scope_state *scope)
+
+static uint32_t from_stat(const struct stat *st, metadata *out)
 {
-    return exception_filter(exception, scope->checkpoint.data, scope->checkpoint.size);
-}
+    if (!S_ISREG(st->st_mode)) return EINVAL;
+    if (st->st_size < 0 || (uintmax_t)st->st_size > PTRDIFF_MAX) return EOVERFLOW;
+#if defined(__APPLE__)
+    struct timespec time = st->st_mtimespec;
 #else
+    struct timespec time = st->st_mtim;
+#endif
+    *out = (metadata){.id = {(uint64_t)st->st_dev, (uint64_t)st->st_ino},
+                      .size = (size_t)st->st_size, .seconds = time.tv_sec, .fraction = (uint32_t)time.tv_nsec};
+    return 0;
+}
+
+static uint32_t open_native(const char *path, enum access_mode mode, intptr_t *file, metadata *out)
+{
+    int fd;
+    do {
+        fd = open(path, (mode == writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return errno;
+    struct stat st;
+    uint32_t error = fstat(fd, &st) == 0 ? from_stat(&st, out) : (uint32_t)errno;
+    if (error) close(fd);
+    else *file = fd;
+    return error;
+}
+
+static uint32_t inspect_path(const char *path, metadata *out)
+{
+    struct stat st;
+    return stat(path, &st) == 0 ? from_stat(&st, out) : (uint32_t)errno;
+}
+
+static uint32_t map_native(entry *e)
+{
+    if (!e->baseline.size) return 0;
+    void *p = mmap(nullptr, e->baseline.size, PROT_READ | (e->writable ? PROT_WRITE : 0),
+                   MAP_SHARED, (int)e->file, 0);
+    if (p == MAP_FAILED) return errno;
+    e->bytes = p;
+    return 0;
+}
+
+static uint32_t unmap_native(entry *e)
+{
+    if (e->bytes && munmap(e->bytes, e->baseline.size) != 0) return errno;
+    e->bytes = nullptr;
+    return 0;
+}
+
+static uint32_t resize_native(entry *e, size_t size)
+{
+    return ftruncate((int)e->file, (off_t)size) == 0 ? 0 : (uint32_t)errno;
+}
+
+static uint32_t flush_native(entry *e)
+{
+    if (e->bytes && msync(e->bytes, e->baseline.size, MS_SYNC) != 0) return errno;
+    return 0;
+}
+
+static bool atomic_supported(unsigned width)
+{
+    return width == 4 ? __atomic_always_lock_free(4, nullptr) : __atomic_always_lock_free(8, nullptr);
+}
+
+static void atomic_native(entry *e, size_t at, unsigned width, const void *src, size_t n)
+{
+    uint8_t *p = e->bytes + at - at % width;
+    if (width == 4) {
+        uint32_t word = __atomic_load_n((uint32_t *)p, __ATOMIC_RELAXED);
+        memcpy((uint8_t *)&word + at % width, src, n);
+        mark_atomic_store();
+        __atomic_store_n((uint32_t *)p, word, __ATOMIC_RELEASE);
+    } else {
+        uint64_t word = __atomic_load_n((uint64_t *)p, __ATOMIC_RELAXED);
+        memcpy((uint8_t *)&word + at % width, src, n);
+        mark_atomic_store();
+        __atomic_store_n((uint64_t *)p, word, __ATOMIC_RELEASE);
+    }
+}
+
+// The handler only reads lock-free atomics. It never needs to initialize TLS,
+// including when a thread that has never used a guard receives SIGBUS.
 typedef struct {
     _Atomic(pthread_t) owner;
-    _Atomic(mapped_read_checkpoint *) context;
+    _Atomic(sigjmp_buf *) env;
+    _Atomic(uintptr_t) base, length;
 } checkpoint_slot;
 
-static checkpoint_slot checkpoints[checkpoint_count];
-static pthread_once_t protection_once = PTHREAD_ONCE_INIT;
-static bool protection_installed;
+static checkpoint_slot slots[32];
+static thread_local checkpoint_slot *current;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static bool installed;
+static pthread_key_t slot_key;
 
-#if defined(__ANDROID__)
+static void release_slot(void *ptr)
+{
+    checkpoint_slot *slot = ptr;
+    atomic_store_explicit(&slot->env, nullptr, memory_order_release);
+    atomic_store_explicit(&slot->owner, 0, memory_order_release);
+}
+
+static bool synchronous_fault(int code, [[maybe_unused]] void *context)
+{
+#ifdef __APPLE__
+    // Darwin may report software-delivered SIGBUS with BUS_ADRALN. Confirm
+    // the saved exception was a memory fault before using a checkpoint.
+    const ucontext_t *uc = context;
+    if (!uc || !uc->uc_mcontext) return false;
+#if defined(__aarch64__)
+    unsigned ec = uc->uc_mcontext->__es.__esr >> 26;
+    if (ec != 0x20 && ec != 0x21 && ec != 0x22 &&
+        ec != 0x24 && ec != 0x25 && ec != 0x26) return false;
+#elif defined(__x86_64__)
+    unsigned trap = uc->uc_mcontext->__es.__trapno;
+    if (trap != 14 && trap != 17 && trap != 13) return false;
+#else
+#error Unsupported Darwin exception context
+#endif
+#endif
+    switch (code) {
+    case BUS_ADRALN:
+    case BUS_ADRERR:
+    case BUS_OBJERR:
+#ifdef BUS_MCEERR_AR
+    case BUS_MCEERR_AR:
+#endif
+        return true;
+    default:
+        return false;
+    }
+}
+
+#if defined(__ANDROID__) && defined(__LP64__)
+#include <elf.h>
 typedef void (*crash_handler)(int, siginfo_t *, void *);
 static _Atomic(crash_handler) android_crash_handler;
 
-// Android's debuggerd handler lives in the system ELF interpreter, which
-// Bionic may not report through dladdr(). Application handlers are separate.
+/* Android's debuggerd handler lives in the system ELF interpreter, which
+ * Bionic may not report through dladdr(). Application handlers are separate. */
 static bool android_system_handler(const struct sigaction *action)
 {
     if (action->sa_handler == SIG_IGN || (action->sa_flags & SA_SIGINFO) == 0 ||
@@ -342,1536 +1174,126 @@ static bool android_system_handler(const struct sigaction *action)
 }
 #endif
 
-static bool mapping_signal(const siginfo_t *info, const void *context)
+static void dispatch(int signo, siginfo_t *info, void *context)
 {
-    if (info->si_code == BUS_ADRERR) {
-        return true;
-    }
-#if defined(__APPLE__)
-    if (info->si_code != BUS_ADRALN || !context) {
-        return false;
-    }
-    const mcontext_t machine = ((const ucontext_t *)context)->uc_mcontext;
-    if (!machine) {
-        return false;
-    }
-#if defined(__aarch64__)
-    const unsigned esr = machine->__es.__esr;
-    const unsigned fault_status = esr & 0x3fU;
-    return (esr >> 26) == 0x24 && fault_status >= 0x04 && fault_status <= 0x07;
-#elif defined(__x86_64__)
-    return machine->__es.__trapno == 14;
-#endif
-#else
-    (void)context;
-#endif
-    return false;
-}
-
-static void sigbus_handler(int signal_number, siginfo_t *info, void *context)
-{
-    if (info && mapping_signal(info, context)) {
-        const pthread_t thread = pthread_self();
-        const uintptr_t address = (uintptr_t)info->si_addr;
-        for (size_t index = 0; index < checkpoint_count; ++index) {
-            checkpoint_slot *slot = &checkpoints[index];
-            if (atomic_load(&slot->owner) == thread) {
-                mapped_read_checkpoint *current = atomic_load(&slot->context);
-                if (current) {
-                    const uintptr_t base = (uintptr_t)current->data;
-                    if (address >= base && address - base < current->size) {
-                        siglongjmp(current->jump, 1);
-                    }
+    int saved_errno = errno;
+    if (info && synchronous_fault(info->si_code, context)) {
+        pthread_t self = pthread_self();
+        for (size_t i = 0; i < sizeof slots / sizeof slots[0]; ++i) {
+            if (atomic_load_explicit(&slots[i].owner, memory_order_relaxed) == self) {
+                sigjmp_buf *env = atomic_load_explicit(&slots[i].env, memory_order_acquire);
+                uintptr_t base = atomic_load_explicit(&slots[i].base, memory_order_relaxed);
+                uintptr_t length = atomic_load_explicit(&slots[i].length, memory_order_relaxed);
+                if (env && (uintptr_t)info->si_addr - base < length) {
+                    errno = saved_errno;
+                    siglongjmp(*env, 1);
                 }
                 break;
             }
         }
     }
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) && defined(__LP64__)
     crash_handler previous = atomic_load(&android_crash_handler);
     if (previous) {
-        previous(signal_number, info, context);
+        errno = saved_errno;
+        previous(signo, info, context);
         return;
     }
 #endif
-
-    struct sigaction action = {0};
-    action.sa_handler = SIG_DFL;
-    sigset_t mask;
-    if (sigemptyset(&action.sa_mask) == 0 && sigemptyset(&mask) == 0 &&
-        sigaddset(&mask, signal_number) == 0 && sigaction(signal_number, &action, NULL) == 0 &&
-        raise(signal_number) == 0) {
-        pthread_sigmask(SIG_UNBLOCK, &mask, NULL);
+    // SIGBUS is blocked during delivery. Re-raise with default disposition.
+    struct sigaction action = {.sa_handler = SIG_DFL};
+    sigset_t bus;
+    if (sigemptyset(&action.sa_mask) == 0 && sigaction(signo, &action, nullptr) == 0 &&
+        sigemptyset(&bus) == 0 && sigaddset(&bus, signo) == 0 && raise(signo) == 0) {
+        pthread_sigmask(SIG_UNBLOCK, &bus, nullptr);
     }
-    _exit(128 + signal_number);
+    _exit(128 + signo);
 }
 
-static void install_protection(void)
+static void install(void)
 {
     struct sigaction previous;
-    if (!atomic_is_lock_free(&checkpoints[0].owner) ||
-        !atomic_is_lock_free(&checkpoints[0].context) ||
-        sigaction(SIGBUS, NULL, &previous) != 0) {
+    if (!atomic_is_lock_free(&slots[0].owner) || !atomic_is_lock_free(&slots[0].env) ||
+        !atomic_is_lock_free(&slots[0].base) || !atomic_is_lock_free(&slots[0].length) ||
+        sigaction(SIGBUS, nullptr, &previous) != 0) {
         return;
     }
-
-    struct sigaction action = {0};
+    struct sigaction action = {.sa_sigaction = dispatch, .sa_flags = SA_SIGINFO};
     if (previous.sa_handler == SIG_DFL) {
-        action.sa_flags = SA_SIGINFO;
-        if (sigemptyset(&action.sa_mask) != 0) {
-            return;
-        }
+        if (sigemptyset(&action.sa_mask) != 0) return;
     } else {
-#if defined(__ANDROID__)
-        if (!android_system_handler(&previous)) {
-            return;
-        }
-        atomic_store(&android_crash_handler, previous.sa_sigaction);
+#if defined(__ANDROID__) && defined(__LP64__)
+        if (!android_system_handler(&previous)) return;
         action = previous;
+        action.sa_sigaction = dispatch;
+        atomic_store(&android_crash_handler, previous.sa_sigaction);
 #else
         return;
 #endif
     }
-    action.sa_sigaction = sigbus_handler;
-    protection_installed = sigaction(SIGBUS, &action, NULL) == 0;
+    if (pthread_key_create(&slot_key, release_slot) != 0) return;
+    installed = sigaction(SIGBUS, &action, nullptr) == 0;
+    if (!installed) pthread_key_delete(slot_key);
 }
 
-static int reserve_guard(void)
+static void publish_range(const entry *e)
 {
-    sigset_t mask;
-    if (pthread_sigmask(SIG_SETMASK, NULL, &mask) != 0 || sigismember(&mask, SIGBUS) != 0 ||
-        pthread_once(&protection_once, install_protection) != 0 || !protection_installed) {
-        return MAPPED_ERR_PROTECTION;
-    }
-
-    const pthread_t thread = pthread_self();
-    for (size_t index = 0; index < checkpoint_count; ++index) {
-        checkpoint_slot *slot = &checkpoints[index];
-        pthread_t vacant = (pthread_t)0;
-        if (atomic_compare_exchange_strong(&slot->owner, &vacant, thread)) {
-            return (int)index;
-        }
-    }
-    return MAPPED_ERR_PROTECTION;
+    atomic_store_explicit(&current->length, 0, memory_order_relaxed);
+    atomic_store_explicit(&current->base, e ? (uintptr_t)e->bytes : 0, memory_order_relaxed);
+    atomic_store_explicit(&current->length, e ? e->baseline.size : 0, memory_order_release);
 }
 
-static void release_guard(int guard)
+static bool owner_arm(void *env)
 {
-    atomic_store(&checkpoints[guard].context, NULL);
-    atomic_store(&checkpoints[guard].owner, (pthread_t)0);
-}
-
-static int guarded_call(int guard, const uint8_t *data, size_t size,
-                        guarded_operation operation, void *args)
-{
-    checkpoint_slot *slot = &checkpoints[guard];
-    mapped_read_checkpoint current = {.data = data, .size = size};
-    int status;
-    if (sigsetjmp(current.jump, 1) == 0) {
-        atomic_store(&slot->context, &current);
-        const int result = operation(data, size, args);
-        status = result >= 0 ? result : MAPPED_ERR_INVALID_ARGUMENT;
-    } else {
-        status = MAPPED_ERR_MAPPING_FAULT;
-    }
-    atomic_store(&slot->context, NULL);
-    return status;
-}
-#endif
-
-// Mapping pool and file admission
-
-static int make_view(file_handle file, const uint8_t **data, size_t *size)
-{
-    int64_t extent;
-    if (!file_size(file, &extent) || extent > PTRDIFF_MAX) {
-        return MAPPED_ERR_MAP;
-    }
-    *size = (size_t)extent;
-    *data = *size == 0 ? NULL : map_region(file, 0, *size, false);
-    return *data || *size == 0 ? MAPPED_OK : MAPPED_ERR_MAP;
-}
-
-typedef enum {
-    VIEW_EMPTY,
-    VIEW_BUILDING,
-    VIEW_READY,
-    VIEW_RETIRED,
-    VIEW_UNMAPPING,
-    VIEW_FAILED
-} view_state;
-
-typedef struct {
-    condition changed;
-    bool occupied;
-    bool evicting;
-    file_identity identity;
-    file_handle file;
-    size_t users;
-    size_t active_readers;
-    size_t waiting_writers;
-    bool writing;
-    uint64_t last_used;
-    view_state state;
-    const uint8_t *data;
-    size_t size;
-    size_t pins;
-#if !defined(_WIN32)
-    size_t native_users;
-    bool native_transition;
-    bool native_broken;
-#endif
-} file_entry;
-
-static file_entry files[cache_size];
-static uint64_t use_clock;
-// Negative records a failed initialization. Successful conditions remain live.
-static int pool_ready;
-
-// Called with the pool mutex held and returns with it held.
-static bool evict_file(file_entry *file)
-{
-    file->evicting = true;
-    unlock_pool();
-    (void)TEST_HOOK(TEST_EVICT_FILE, file, 0);
-    const bool removed = remove_view(file->data, file->size);
-    if (removed && file->file != INVALID_FILE) {
-        close_file(file->file);
-    }
-
-    lock_pool();
-    if (removed) {
-        file->occupied = false;
-        file->file = INVALID_FILE;
-        file->data = NULL;
-        file->size = 0;
-        file->state = VIEW_EMPTY;
-    } else {
-        file->state = VIEW_FAILED;
-    }
-    file->evicting = false;
-    notify_pool(&file->changed);
-    return removed;
-}
-
-static int reserve_file(const file_identity *identity, file_handle *opened, file_entry **result)
-{
-    lock_pool();
-    if (pool_ready == 0) {
-        pool_ready = 1;
-        for (size_t index = 0; index < cache_size; ++index) {
-            if (!init_condition(&files[index].changed)) {
-                pool_ready = -1;
-                break;
-            }
-        }
-    }
-    if (pool_ready < 0) {
-        unlock_pool();
-        return MAPPED_ERR_IO;
-    }
-
-    for (;;) {
-        file_entry *match = NULL;
-        file_entry *vacant = NULL;
-        file_entry *idle = NULL;
-        for (size_t index = 0; index < cache_size; ++index) {
-            file_entry *file = &files[index];
-            if (!file->occupied) {
-                vacant = file;
-            } else if (same_file(&file->identity, identity)) {
-                match = file;
-                break;
-            } else if (file->users == 0 && !file->evicting &&
-                       (!idle || file->last_used < idle->last_used)) {
-                idle = file;
-            }
-        }
-
-        file_entry *entry = match;
-        if (match) {
-            if (match->evicting) {
-                wait_pool(&match->changed);
-                continue;
-            }
-#if !defined(_WIN32)
-            if (match->native_broken) {
-                if (match->users == 0 && evict_file(match)) {
-                    continue;
-                }
-                unlock_pool();
-                return MAPPED_ERR_LOCK;
-            }
-#endif
-        } else if (vacant) {
-            vacant->occupied = true;
-            vacant->identity = *identity;
-            vacant->file = INVALID_FILE;
-            vacant->users = 0;
-#if !defined(_WIN32)
-            vacant->native_broken = false;
-#endif
-            entry = vacant;
-        } else {
-            if (!idle) {
-                unlock_pool();
-                return MAPPED_ERR_CAPACITY;
-            }
-            if (!evict_file(idle)) {
-                unlock_pool();
-                return MAPPED_ERR_MAP;
-            }
-            continue;
-        }
-
-        if (opened && entry->file == INVALID_FILE) {
-            entry->file = *opened;
-            *opened = INVALID_FILE;
-        }
-        ++entry->users;
-        *result = entry;
-        (void)TEST_HOOK(TEST_RESERVE_FILE, entry, 0);
-        unlock_pool();
-        return MAPPED_OK;
-    }
-}
-
-static void release_file(file_entry *file)
-{
-    lock_pool();
-    file->last_used = ++use_clock;
-    --file->users;
-    if (file->users == 0 && file->file == INVALID_FILE && file->state == VIEW_EMPTY) {
-        file->occupied = false;
-    }
-#if !defined(_WIN32)
-    if (file->users == 0 && file->native_broken) {
-        (void)evict_file(file);
-    }
-#endif
-    unlock_pool();
-}
-
-static void admit_read(file_entry *file)
-{
-    lock_pool();
-    while (file->writing || file->waiting_writers != 0 ||
-           file->state == VIEW_RETIRED || file->state == VIEW_UNMAPPING) {
-        wait_pool(&file->changed);
-    }
-    ++file->active_readers;
-    unlock_pool();
-}
-
-static void release_read(file_entry *file)
-{
-    lock_pool();
-    if (--file->active_readers == 0) {
-        notify_pool(&file->changed);
-    }
-    unlock_pool();
-}
-
-static void admit_writer(file_entry *file)
-{
-    lock_pool();
-    ++file->waiting_writers;
-    while (file->writing || file->active_readers != 0) {
-        (void)TEST_HOOK(TEST_WRITER_WAITING, NULL, 0);
-        wait_pool(&file->changed);
-    }
-    --file->waiting_writers;
-    file->writing = true;
-    unlock_pool();
-}
-
-static void release_writer(file_entry *file)
-{
-    lock_pool();
-    file->writing = false;
-    notify_pool(&file->changed);
-    unlock_pool();
-}
-
-// Native file locks
-
-#if defined(_WIN32)
-static int lock_handle(file_handle handle, bool write)
-{
-    if (TEST_FAILS(TEST_LOCK, NULL, write)) {
-        return MAPPED_ERR_LOCK;
-    }
-    OVERLAPPED operation = {0};
-    const DWORD flags = write ? LOCKFILE_EXCLUSIVE_LOCK : 0;
-    if (!LockFileEx(handle, flags, 0, MAXDWORD, MAXDWORD, &operation)) {
-        DWORD transferred;
-        if (GetLastError() != ERROR_IO_PENDING ||
-            !GetOverlappedResult(handle, &operation, &transferred, TRUE)) {
-            return MAPPED_ERR_LOCK;
-        }
-    }
-    return MAPPED_OK;
-}
-
-static int unlock_handle(file_handle handle)
-{
-    if (TEST_FAILS(TEST_UNLOCK, NULL, 0)) {
-        return MAPPED_ERR_LOCK;
-    }
-    OVERLAPPED operation = {0};
-    return UnlockFileEx(handle, 0, MAXDWORD, MAXDWORD, &operation) ? MAPPED_OK : MAPPED_ERR_LOCK;
-}
-
-static int lock_read(file_entry *file, file_handle *lease)
-{
-    const DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    HANDLE handle = ReOpenFile(file->file, GENERIC_READ, sharing, FILE_FLAG_OVERLAPPED);
-    if (handle == INVALID_FILE) {
-        return MAPPED_ERR_OPEN;
-    }
-    const int status = lock_handle(handle, false);
-    if (status != MAPPED_OK) {
-        close_file(handle);
-        return status;
-    }
-    *lease = handle;
-    return MAPPED_OK;
-}
-
-static int unlock_read(file_entry *file, file_handle lease)
-{
-    (void)file;
-    const int status = unlock_handle(lease);
-    close_file(lease);
-    return status;
-}
-#else
-static int change_file_lock(file_handle file, short mode)
-{
-#if defined(F_OFD_SETLKW) && defined(F_OFD_SETLK)
-    struct flock range = {0};
-    range.l_type = mode;
-    range.l_whence = SEEK_SET;
-    const int command = mode == F_UNLCK ? F_OFD_SETLK : F_OFD_SETLKW;
-    int result;
-    do {
-#if defined(MAPPED_FILE_IO_TEST_HOOKS)
-        const int injected = TEST_HOOK(mode == F_UNLCK ? TEST_UNLOCK : TEST_LOCK, NULL, mode);
-        if (injected < 0) {
-            result = -1;
-            errno = -injected;
-        } else
-#endif
-        {
-            result = fcntl(file, command, &range);
-        }
-    } while (result < 0 && errno == EINTR);
-    if (result == 0) {
-        return MAPPED_OK;
-    }
-    return errno == EINVAL || errno == ENOTSUP ? MAPPED_ERR_UNSUPPORTED : MAPPED_ERR_LOCK;
-#else
-    (void)file;
-    (void)mode;
-    return MAPPED_ERR_UNSUPPORTED;
-#endif
-}
-
-static int lock_read(file_entry *file, file_handle *lease)
-{
-    lock_pool();
-    while (file->native_transition) {
-        wait_pool(&file->changed);
-    }
-    if (file->native_broken) {
-        unlock_pool();
-        return MAPPED_ERR_LOCK;
-    }
-    if (file->native_users == 0) {
-        file->native_transition = true;
-        unlock_pool();
-        const int status = change_file_lock(file->file, F_RDLCK);
-        lock_pool();
-        file->native_transition = false;
-        notify_pool(&file->changed);
-        if (status != MAPPED_OK) {
-            unlock_pool();
-            return status;
-        }
-    }
-    ++file->native_users;
-    *lease = file->file;
-    unlock_pool();
-    return MAPPED_OK;
-}
-
-static int unlock_read(file_entry *file, file_handle lease)
-{
-    lock_pool();
-    if (--file->native_users != 0) {
-        unlock_pool();
-        return MAPPED_OK;
-    }
-    file->native_transition = true;
-    unlock_pool();
-    const int status = change_file_lock(lease, F_UNLCK);
-    lock_pool();
-    file->native_broken = status != MAPPED_OK;
-    file->native_transition = false;
-    notify_pool(&file->changed);
-    unlock_pool();
-    return status;
-}
-#endif
-
-// Read views and recovery
-
-enum { RETRY_AFTER_DRAIN = 1 };
-
-static int pin_view(file_entry *file, file_handle lease, const uint8_t **data, size_t *size)
-{
-    lock_pool();
-    while (file->state == VIEW_BUILDING) {
-        wait_pool(&file->changed);
-    }
-
-    if (file->state == VIEW_RETIRED || file->state == VIEW_UNMAPPING) {
-        unlock_pool();
-        return RETRY_AFTER_DRAIN;
-    }
-    if (file->state == VIEW_FAILED) {
-        unlock_pool();
-        return MAPPED_ERR_MAP;
-    }
-    if (file->state == VIEW_EMPTY) {
-        file->state = VIEW_BUILDING;
-        unlock_pool();
-        const uint8_t *new_data;
-        size_t new_size;
-        const int status = make_view(lease, &new_data, &new_size);
-        lock_pool();
-        if (status != MAPPED_OK) {
-            file->state = VIEW_EMPTY;
-            notify_pool(&file->changed);
-            unlock_pool();
-            return status;
-        }
-        file->data = new_data;
-        file->size = new_size;
-        file->state = VIEW_READY;
-        notify_pool(&file->changed);
-    }
-    ++file->pins;
-    *data = file->data;
-    *size = file->size;
-    unlock_pool();
-    return MAPPED_OK;
-}
-
-static int finish_view(file_entry *file, int status)
-{
-    lock_pool();
-    if (status == MAPPED_ERR_MAPPING_FAULT) {
-        file->state = VIEW_RETIRED;
-    } else if (file->state == VIEW_RETIRED && status >= 0) {
-        status = MAPPED_ERR_VIEW_INVALIDATED;
-    }
-
-    --file->pins;
-#if defined(_WIN32)
-    const bool release_view = file->pins == 0;
-#else
-    const bool release_view = file->pins == 0 && file->state == VIEW_RETIRED;
-#endif
-    if (release_view) {
-        file->state = VIEW_UNMAPPING;
-        unlock_pool();
-        const bool removed = remove_view(file->data, file->size);
-        lock_pool();
-        if (removed) {
-            file->data = NULL;
-            file->size = 0;
-            file->state = VIEW_EMPTY;
-        } else {
-            file->state = VIEW_FAILED;
-            if (status >= 0) {
-                status = MAPPED_ERR_MAP;
-            }
-        }
-        notify_pool(&file->changed);
-    }
-    unlock_pool();
-    return status;
-}
-
-static int owner_read_begin(const char *path, mapped_read_scope_state *scope)
-{
-    if (!path || !path[0]) {
-        return MAPPED_ERR_INVALID_ARGUMENT;
-    }
-    if (inside_read_scope || active_session) {
-        return MAPPED_ERR_REENTRANT;
-    }
-
-    file_handle opened;
-    file_identity identity;
-    int status = open_file(path, false, &opened, &identity);
-    if (status != MAPPED_OK) {
-        return status;
-    }
-
-    file_entry *file;
-    status = reserve_file(&identity, &opened, &file);
-    if (opened != INVALID_FILE) {
-        close_file(opened);
-    }
-    if (status != MAPPED_OK) {
-        return status;
-    }
-
-    for (;;) {
-        admit_read(file);
-        file_handle lease;
-        status = lock_read(file, &lease);
-        if (status != MAPPED_OK) {
-            release_read(file);
-            break;
-        }
-
-        (void)TEST_HOOK(TEST_BEFORE_READ_PIN, NULL, 0);
-        const uint8_t *data;
-        size_t size;
-        status = pin_view(file, lease, &data, &size);
-        const bool retry = status == RETRY_AFTER_DRAIN;
-        if (retry) {
-            (void)TEST_HOOK(TEST_READ_RETRY, NULL, 0);
-        }
-        if (status == MAPPED_OK) {
-            const int guard = reserve_guard();
-            if (guard >= 0) {
-                scope->checkpoint.data = data;
-                scope->checkpoint.size = size;
-                scope->file = file;
-                scope->lease = lease;
-                scope->guard = guard;
-                inside_read_scope = true;
-                return MAPPED_OK;
-            }
-            status = finish_view(file, guard);
-        }
-        const int cleanup = unlock_read(file, lease);
-        release_read(file);
-        if (status >= 0 && cleanup != MAPPED_OK) {
-            status = cleanup;
-        }
-        if (!retry || cleanup != MAPPED_OK) {
-            break;
-        }
-    }
-
-    release_file(file);
-    return status;
-}
-
-#if !defined(_WIN32)
-static const uint8_t *owner_read_arm(mapped_read_scope_state *scope)
-{
-    atomic_store(&checkpoints[scope->guard].context, &scope->checkpoint);
-    return scope->checkpoint.data;
-}
-#endif
-
-static int owner_read_end(mapped_read_scope_state *scope)
-{
-    file_entry *file = scope->file;
-    release_guard(scope->guard);
-    inside_read_scope = false;
-    const int status = finish_view(file, scope->result);
-    const int cleanup = unlock_read(file, scope->lease);
-    release_read(file);
-    release_file(file);
-    return status == MAPPED_OK ? cleanup : status;
-}
-
-// Write operations
-
-typedef enum { OVERWRITE, INSERT, ERASE, ATOMIC_WRITE } edit_kind;
-
-typedef struct {
-    edit_kind kind;
-    int64_t offset;
-    const uint8_t *data;
-    size_t size;
-} edit_request;
-
-struct write_session {
-    file_entry *file;
-    file_handle handle;
-    const char *path;
-    int64_t expected_size;
-    int status;
-    bool changed;
-#if defined(_WIN32)
-    uint8_t *write_view;
-#endif
-};
-
-#if defined(_WIN32)
-#if defined(MAPPED_FILE_IO_TEST_WRITE_FAULT)
-void mapped_test_before_write_copy(const uint8_t *destination);
-#endif
-
-static int copy_overwrite(const uint8_t *view, size_t size, void *argument)
-{
-    const edit_request *edit = argument;
-#if defined(MAPPED_FILE_IO_TEST_WRITE_FAULT)
-    mapped_test_before_write_copy(view);
-#endif
-    memcpy((void *)view, edit->data, size);
-    return MAPPED_OK;
-}
-
-static int finish_write_view(write_session *scope)
-{
-    if (!scope->write_view) {
-        return MAPPED_OK;
-    }
-    const size_t size = (size_t)scope->expected_size;
-    const bool flushed = !TEST_FAILS(TEST_FLUSH_VIEW, scope->write_view, size) &&
-                         FlushViewOfFile(scope->write_view, size) != 0;
-    const bool unmapped = remove_view(scope->write_view, size);
-    if (unmapped) {
-        scope->write_view = NULL;
-    }
-    if (!flushed) {
-        return MAPPED_ERR_FLUSH_FAILED;
-    }
-    return unmapped ? MAPPED_OK : MAPPED_ERR_WRITE_UNCONFIRMED;
-}
-#endif
-
-static int check_write_path(const char *path, const file_identity *identity)
-{
-    file_identity observed_identity;
-#if defined(_WIN32)
-    file_handle observed;
-    const int status = open_windows_file(path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
-                                         &observed, &observed_identity);
-    if (status != MAPPED_OK) {
-        return status;
-    }
-    close_file(observed);
-#else
-    struct stat info;
-    int result;
-    do {
-        result = stat(path, &info);
-    } while (result < 0 && errno == EINTR);
-    if (result < 0) {
-        return errno == ENOENT || errno == ENOTDIR ? MAPPED_ERR_FILE_CHANGED : MAPPED_ERR_IO;
-    }
-    if (!S_ISREG(info.st_mode)) {
-        return MAPPED_ERR_FILE_CHANGED;
-    }
-    observed_identity = (file_identity){info.st_dev, info.st_ino};
-#endif
-    return same_file(&observed_identity, identity) ? MAPPED_OK : MAPPED_ERR_FILE_CHANGED;
-}
-
-static bool path_matches(const char *path, const file_identity *identity)
-{
-#if defined(_WIN32)
-    return check_write_path(path, identity) == MAPPED_OK;
-#else
-    file_handle observed;
-    file_identity observed_identity;
-    const int status = open_file(path, false, &observed, &observed_identity);
-    if (status != MAPPED_OK) {
-        return false;
-    }
-    close_file(observed);
-    return same_file(&observed_identity, identity);
-#endif
-}
-
-// The writer owns admission. No borrower can pin or replace this view.
-static int discard_read_view(file_entry *file)
-{
-    if (!remove_view(file->data, file->size)) {
-        return MAPPED_ERR_MAP;
-    }
-    lock_pool();
-    file->data = NULL;
-    file->size = 0;
-    file->state = VIEW_EMPTY;
-    unlock_pool();
-    return MAPPED_OK;
-}
-
-static int transfer_at(file_handle file, int64_t offset, uint8_t *destination,
-                       const uint8_t *source, size_t size, bool *changed)
-{
-    const size_t max_transfer = 1U << 30;
-    while (size != 0) {
-        const size_t requested = size < max_transfer ? size : max_transfer;
-#if defined(_WIN32)
-        const int injected = TEST_HOOK(TEST_TRANSFER, source, requested);
-        if (injected < 0) {
-            return MAPPED_ERR_IO;
-        }
-        const size_t native_size = injected > 0 && (size_t)injected < requested
-                                   ? (size_t)injected : requested;
-        const uint64_t start = (uint64_t)offset;
-        OVERLAPPED operation = {0};
-        operation.Offset = (DWORD)start;
-        operation.OffsetHigh = (DWORD)(start >> 32);
-        DWORD transferred = 0;
-        const BOOL started = source ? WriteFile(file, source, (DWORD)native_size, NULL, &operation)
-                                    : ReadFile(file, destination, (DWORD)native_size, NULL, &operation);
-        if ((!started && GetLastError() != ERROR_IO_PENDING) ||
-            !GetOverlappedResult(file, &operation, &transferred, TRUE)) {
-            if (source && transferred != 0) {
-                *changed = true;
-            }
-            return MAPPED_ERR_IO;
-        }
-#else
-        ssize_t transferred;
-        do {
-            size_t native_size = requested;
-#if defined(MAPPED_FILE_IO_TEST_HOOKS)
-            const int injected = TEST_HOOK(TEST_TRANSFER, source, requested);
-            if (injected < 0) {
-                transferred = -1;
-                errno = -injected;
-                continue;
-            }
-            if (injected > 0 && (size_t)injected < requested) {
-                native_size = (size_t)injected;
-            }
-#endif
-            transferred = source ? pwrite(file, source, native_size, (off_t)offset)
-                                 : pread(file, destination, native_size, (off_t)offset);
-        } while (transferred < 0 && errno == EINTR);
-        if (transferred < 0) {
-            return MAPPED_ERR_IO;
-        }
-#endif
-        if (transferred == 0) {
-            return MAPPED_ERR_IO;
-        }
-        const size_t count = (size_t)transferred;
-        if (source) {
-            *changed = true;
-            source += count;
-        } else {
-            destination += count;
-        }
-        offset += (int64_t)count;
-        size -= count;
-    }
-    return MAPPED_OK;
-}
-
-static int resize_file(file_handle file, int64_t previous_size, int64_t size, bool *changed)
-{
-    if (TEST_FAILS(TEST_RESIZE, NULL, 0)) {
-        return MAPPED_ERR_IO;
-    }
-#if defined(_WIN32)
-    LARGE_INTEGER extent;
-    extent.QuadPart = size;
-    if (!SetFilePointerEx(file, extent, NULL, FILE_BEGIN)) {
-        return MAPPED_ERR_IO;
-    }
-    const bool success = SetEndOfFile(file) != 0;
-#else
-    int result;
-    do {
-        result = ftruncate(file, (off_t)size);
-    } while (result != 0 && errno == EINTR);
-    const bool success = result == 0;
-#endif
-    if (success) {
-        *changed = true;
-        return MAPPED_OK;
-    }
-
-    int64_t observed;
-    if (!file_size(file, &observed) || observed != previous_size) {
-        *changed = true;
-    }
-    return MAPPED_ERR_IO;
-}
-
-static int flush_file(file_handle file)
-{
-    if (TEST_FAILS(TEST_FLUSH_FILE, NULL, 0)) {
-        return MAPPED_ERR_FLUSH_FAILED;
-    }
-#if defined(_WIN32)
-    return FlushFileBuffers(file) ? MAPPED_OK : MAPPED_ERR_FLUSH_FAILED;
-#else
-    int result;
-    do {
-        result = fsync(file);
-    } while (result != 0 && errno == EINTR);
-    return result == 0 ? MAPPED_OK : MAPPED_ERR_FLUSH_FAILED;
-#endif
-}
-
-enum { move_chunk_size = 65536 };
-
-static int move_suffix(file_handle file, int64_t source, int64_t destination,
-                       int64_t length, bool *changed)
-{
-    uint8_t buffer[move_chunk_size];
-    const bool backward = destination > source;
-    while (length != 0) {
-        const size_t count = length > move_chunk_size ? move_chunk_size : (size_t)length;
-        const int64_t position = backward ? length - (int64_t)count : 0;
-        int status = transfer_at(file, source + position, buffer, NULL, count, changed);
-        if (status != MAPPED_OK) {
-            return status;
-        }
-        status = transfer_at(file, destination + position, NULL, buffer, count, changed);
-        if (status != MAPPED_OK) {
-            return status;
-        }
-        if (!backward) {
-            source += (int64_t)count;
-            destination += (int64_t)count;
-        }
-        length -= (int64_t)count;
-    }
-    return MAPPED_OK;
-}
-
-#if defined(_WIN32)
-static int zero_gap(file_handle file, int64_t offset, int64_t end, bool *changed)
-{
-    static const uint8_t zeros[move_chunk_size] = {0};
-    while (offset < end) {
-        const int64_t remaining = end - offset;
-        const size_t count = remaining > move_chunk_size ? move_chunk_size : (size_t)remaining;
-        const int status = transfer_at(file, offset, NULL, zeros, count, changed);
-        if (status != MAPPED_OK) {
-            return status;
-        }
-        offset += (int64_t)count;
-    }
-    return MAPPED_OK;
-}
-#endif
-
-static int apply_regular_edit(file_handle file, const edit_request *edit,
-                              int64_t initial_size, int64_t final_size, bool *changed)
-{
-    const int64_t count = (int64_t)edit->size;
-    if (edit->kind == INSERT) {
-        int status = resize_file(file, initial_size, final_size, changed);
-        if (status != MAPPED_OK) {
-            return status;
-        }
-        status = move_suffix(file, edit->offset, edit->offset + count,
-                             initial_size - edit->offset, changed);
-        if (status != MAPPED_OK) {
-            return status;
-        }
-    } else if (edit->kind == ERASE) {
-        const int64_t source = edit->offset + count;
-        const int status = move_suffix(file, source, edit->offset, initial_size - source, changed);
-        if (status != MAPPED_OK) {
-            return status;
-        }
-        return resize_file(file, initial_size, final_size, changed);
-    }
-#if defined(_WIN32)
-    else if (edit->offset > initial_size) {
-        const int status = zero_gap(file, initial_size, edit->offset, changed);
-        if (status != MAPPED_OK) {
-            return status;
-        }
-    }
-#endif
-    return transfer_at(file, edit->offset, NULL, edit->data, edit->size, changed);
-}
-
-static size_t atomic_width(int64_t offset, size_t length)
-{
-    if (length <= 4U - (size_t)(offset % 4)) {
-        return 4;
-    }
-    if (length <= 8U - (size_t)(offset % 8)) {
-        return 8;
-    }
-    return 0;
-}
-
-static bool lock_free_word(size_t width)
-{
-#if defined(_WIN32)
-    return width == sizeof(LONG) || width == sizeof(LONG64);
-#else
-    _Atomic(uint32_t) word32 = 0;
-    _Atomic(uint64_t) word64 = 0;
-    if (width == sizeof(uint32_t)) {
-        return sizeof(word32) == width && _Alignof(_Atomic(uint32_t)) <= width &&
-               atomic_is_lock_free(&word32);
-    }
-    return sizeof(word64) == width && _Alignof(_Atomic(uint64_t)) <= width &&
-           atomic_is_lock_free(&word64);
-#endif
-}
-
-static int64_t mapping_granularity(void)
-{
-#if defined(_WIN32)
-    SYSTEM_INFO info;
-    GetSystemInfo(&info);
-    return info.dwAllocationGranularity;
-#else
-    return sysconf(_SC_PAGESIZE);
-#endif
-}
-
-typedef struct {
-    uint8_t bytes[8];
-    size_t offset;
-    size_t size;
-    bool *changed;
-} atomic_edit;
-
-static int store_atomic_word(const uint8_t *address, size_t width, void *opaque)
-{
-    const atomic_edit *edit = opaque;
-    (void)TEST_HOOK(TEST_ATOMIC_STORE, address, width);
-#if defined(_WIN32)
-    if (width == sizeof(LONG)) {
-        volatile LONG *target = (volatile LONG *)address;
-        LONG word;
-        memcpy(&word, address, sizeof(word));
-        memcpy((uint8_t *)&word + edit->offset, edit->bytes, edit->size);
-        *edit->changed = true;
-        InterlockedExchange(target, word);
-    } else {
-        volatile LONG64 *target = (volatile LONG64 *)address;
-        LONG64 word;
-        memcpy(&word, address, sizeof(word));
-        memcpy((uint8_t *)&word + edit->offset, edit->bytes, edit->size);
-        *edit->changed = true;
-        InterlockedExchange64(target, word);
-    }
-#else
-    if (width == sizeof(uint32_t)) {
-        _Atomic(uint32_t) *target = (_Atomic(uint32_t) *)address;
-        uint32_t word = atomic_load_explicit(target, memory_order_relaxed);
-        memcpy((uint8_t *)&word + edit->offset, edit->bytes, edit->size);
-        *edit->changed = true;
-        atomic_store_explicit(target, word, memory_order_release);
-    } else {
-        _Atomic(uint64_t) *target = (_Atomic(uint64_t) *)address;
-        uint64_t word = atomic_load_explicit(target, memory_order_relaxed);
-        memcpy((uint8_t *)&word + edit->offset, edit->bytes, edit->size);
-        *edit->changed = true;
-        atomic_store_explicit(target, word, memory_order_release);
-    }
-#endif
-    return MAPPED_OK;
-}
-
-static int apply_atomic_edit(file_handle file, const edit_request *edit, int64_t initial_size,
-                             int64_t final_size, size_t width, bool *changed)
-{
-    const int64_t granularity = mapping_granularity();
-    if (granularity < 8 || granularity % 8 != 0 || !lock_free_word(width)) {
-        return MAPPED_ERR_UNSUPPORTED;
-    }
-    const int guard = reserve_guard();
-    if (guard < 0) {
-        return guard;
-    }
-
-    const size_t displacement = (size_t)(edit->offset % (int64_t)width);
-    const int64_t word_start = edit->offset - (int64_t)displacement;
-    const int64_t aligned_offset = word_start - word_start % granularity;
-    const size_t word_in_view = (size_t)(word_start - aligned_offset);
-    const size_t view_length = word_in_view + width;
-    atomic_edit operation = {.offset = displacement, .size = edit->size, .changed = changed};
-    memcpy(operation.bytes, edit->data, edit->size);
-
-    int status = MAPPED_OK;
-    if (final_size != initial_size) {
-        status = resize_file(file, initial_size, final_size, changed);
-#if defined(_WIN32)
-        if (status == MAPPED_OK) {
-            status = zero_gap(file, initial_size, final_size, changed);
-        }
-#endif
-    }
-    if (status == MAPPED_OK) {
-        uint8_t *view = map_region(file, aligned_offset, view_length, true);
-        if (!view) {
-            status = MAPPED_ERR_MAP;
-        } else {
-            status = guarded_call(guard, view + word_in_view, width, store_atomic_word, &operation);
-#if defined(_WIN32)
-            if (status == MAPPED_OK && !FlushViewOfFile(view, view_length)) {
-                status = MAPPED_ERR_FLUSH_FAILED;
-            }
-#endif
-            if (!remove_view(view, view_length) && status == MAPPED_OK) {
-                status = MAPPED_ERR_WRITE_UNCONFIRMED;
-            }
-        }
-    }
-    release_guard(guard);
-    return status;
-}
-
-static bool calculate_edit_extent(const edit_request *edit, int64_t initial_size,
-                                  int64_t *final_size, size_t *atomic_word_size)
-{
-    const int64_t count = (int64_t)edit->size;
-    *final_size = initial_size;
-    *atomic_word_size = 0;
-    switch (edit->kind) {
-        case OVERWRITE:
-            if (initial_size < edit->offset + count) {
-                *final_size = edit->offset + count;
-            }
-            break;
-        case INSERT:
-            if (edit->offset > initial_size || initial_size > INT64_MAX - count) {
+    if (!current) {
+        if (pthread_once(&once, install) != 0 || !installed) return false;
+        pthread_t self = pthread_self();
+        for (size_t i = 0; i < sizeof slots / sizeof slots[0]; ++i) {
+            pthread_t vacant = 0;
+            if (!atomic_compare_exchange_strong(&slots[i].owner, &vacant, self)) continue;
+            if (pthread_setspecific(slot_key, &slots[i]) != 0) {
+                release_slot(&slots[i]);
                 return false;
             }
-            *final_size = initial_size + count;
-            break;
-        case ERASE:
-            if (edit->offset + count > initial_size) {
-                return false;
-            }
-            *final_size = initial_size - count;
-            break;
-        case ATOMIC_WRITE: {
-            const size_t width = atomic_width(edit->offset, edit->size);
-            if (width == 0) {
-                return false;
-            }
-            const int64_t base = edit->offset - edit->offset % (int64_t)width;
-            if (base > INT64_MAX - (int64_t)width) {
-                return false;
-            }
-            if (initial_size < base + (int64_t)width) {
-                *final_size = base + (int64_t)width;
-            }
-            *atomic_word_size = width;
+            current = &slots[i];
             break;
         }
+        if (!current) return false;
     }
+    publish_range(active.file);
+    atomic_store_explicit(&current->env, env, memory_order_release);
     return true;
 }
 
-static int edit_locked(write_session *scope, const edit_request *edit)
+static void disarm_native(void)
 {
-    const int64_t initial_size = scope->expected_size;
-    int64_t final_size;
-    size_t atomic_word_size;
-    if (!calculate_edit_extent(edit, initial_size, &final_size, &atomic_word_size)) {
-        return MAPPED_ERR_INVALID_ARGUMENT;
-    }
-    const int path_status = check_write_path(scope->path, &scope->file->identity);
-    if (path_status != MAPPED_OK) {
-        return path_status;
-    }
-
-    if (initial_size != final_size) {
-#if defined(_WIN32)
-        const int flushed = finish_write_view(scope);
-        if (flushed != MAPPED_OK) {
-            return flushed;
-        }
-#endif
-        const int status = discard_read_view(scope->file);
-        if (status != MAPPED_OK) {
-            return status;
-        }
-    }
-#if defined(_WIN32)
-    if (scope == active_session && edit->kind == OVERWRITE && initial_size == final_size &&
-        initial_size <= PTRDIFF_MAX) {
-        if (!scope->write_view) {
-            scope->write_view = map_region(scope->handle, 0, (size_t)initial_size, true);
-        }
-        if (scope->write_view) {
-            scope->changed = true;
-            const int status = guarded_call(0, scope->write_view + (size_t)edit->offset,
-                                            edit->size, copy_overwrite, (void *)edit);
-            return status == MAPPED_OK ? MAPPED_OK : MAPPED_ERR_WRITE_INCOMPLETE;
-        }
-    }
-#endif
-    bool changed = false;
-    int status;
-    if (edit->kind == ATOMIC_WRITE) {
-        status = apply_atomic_edit(scope->handle, edit, initial_size, final_size, atomic_word_size, &changed);
-    } else {
-        status = apply_regular_edit(scope->handle, edit, initial_size, final_size, &changed);
-    }
-    scope->changed |= changed;
-    if (status != MAPPED_OK) {
-        if (changed && status != MAPPED_ERR_FLUSH_FAILED && status != MAPPED_ERR_WRITE_UNCONFIRMED) {
-            return MAPPED_ERR_WRITE_INCOMPLETE;
-        }
-        return status;
-    }
-    scope->expected_size = final_size;
-    return MAPPED_OK;
+    if (current) atomic_store_explicit(&current->env, nullptr, memory_order_release);
 }
 
-static bool valid_edit(const edit_request *edit)
+static mapped_file_status owner_recover(void)
 {
-    return edit->offset >= 0 && edit->size <= (uint64_t)INT64_MAX &&
-           (edit->kind == INSERT || edit->size <= (uint64_t)(INT64_MAX - edit->offset)) &&
-           (edit->kind == ERASE || edit->data || edit->size == 0);
+    active.fault = true;
+    disarm_native();
+    sigset_t bus;
+    if (sigemptyset(&bus) || sigaddset(&bus, SIGBUS) || pthread_sigmask(SIG_UNBLOCK, &bus, nullptr))
+        return MAPPED_FILE_UNAVAILABLE;
+    return MAPPED_FILE_FAULT;
 }
 
-// Write session lifetime
+static int owner_filter(const void *unused) { (void)unused; return 0; }
 
-static int close_edit(write_session *scope)
+bool mapped_file_detail_arm(const mapped_file_detail_lease *lease, sigjmp_buf *env)
 {
-    // Keep writer admission until the native lock and handle are released.
-#if defined(_WIN32)
-    const int status = unlock_handle(scope->handle);
-#else
-    const int status = change_file_lock(scope->handle, F_UNLCK);
-#endif
-    close_file(scope->handle);
-    release_writer(scope->file);
-    release_file(scope->file);
-    return status;
+    const mapped_dispatcher *d = lease->owner;
+    return d->arm(env);
 }
 
-static int open_edit(const char *path, write_session *scope)
+mapped_file_status mapped_file_detail_recover(const mapped_file_detail_lease *lease)
 {
-    file_handle handle;
-    file_identity identity;
-    int status = open_file(path, true, &handle, &identity);
-    if (status != MAPPED_OK) {
-        return status;
-    }
-    file_entry *file;
-    status = reserve_file(&identity, NULL, &file);
-    if (status != MAPPED_OK) {
-        close_file(handle);
-        return status;
-    }
-
-    admit_writer(file);
-#if defined(_WIN32)
-    status = lock_handle(handle, true);
-#else
-    status = change_file_lock(handle, F_WRLCK);
-#endif
-    if (status != MAPPED_OK) {
-        close_file(handle);
-        release_writer(file);
-        release_file(file);
-        return status;
-    }
-    *scope = (write_session){.file = file, .handle = handle, .path = path};
-    if (!file_size(handle, &scope->expected_size) || !path_matches(path, &identity)) {
-        (void)close_edit(scope);
-        return MAPPED_ERR_IO;
-    }
-    return MAPPED_OK;
+    const mapped_dispatcher *d = lease->owner;
+    return d->recover();
 }
-
-static int finish_edit(write_session *scope, bool flush_after_error)
-{
-    int status = scope->status;
-#if defined(_WIN32)
-    const int view_status = finish_write_view(scope);
-    if (status == MAPPED_OK) {
-        status = view_status;
-    }
-#endif
-    if (scope->changed && (status == MAPPED_OK || flush_after_error)) {
-        const int flushed = flush_file(scope->handle);
-        if (status == MAPPED_OK) {
-            status = flushed;
-        }
-    }
-    if (status == MAPPED_OK && scope->changed) {
-        int64_t observed;
-        if (!file_size(scope->handle, &observed) || observed != scope->expected_size ||
-            !path_matches(scope->path, &scope->file->identity)) {
-            status = MAPPED_ERR_WRITE_UNCONFIRMED;
-        }
-    }
-    const int cleanup = close_edit(scope);
-    if (status == MAPPED_OK && cleanup != MAPPED_OK) {
-        status = scope->changed ? MAPPED_ERR_WRITE_UNCONFIRMED : cleanup;
-    }
-    return status;
-}
-
-static int owner_atomic_write(const char *path, int64_t offset, const uint8_t *data, size_t size)
-{
-    const edit_request edit = {ATOMIC_WRITE, offset, data, size};
-    if (!path || !path[0] || !valid_edit(&edit)) {
-        return MAPPED_ERR_INVALID_ARGUMENT;
-    }
-    if (inside_read_scope || active_session) {
-        return MAPPED_ERR_REENTRANT;
-    }
-    if (size == 0) {
-        return MAPPED_OK;
-    }
-
-    write_session scope;
-    const int status = open_edit(path, &scope);
-    if (status != MAPPED_OK) {
-        return status;
-    }
-    scope.status = edit_locked(&scope, &edit);
-    return finish_edit(&scope, false);
-}
-
-static int owner_write_begin(const char *path)
-{
-    if (!path || !path[0]) {
-        return MAPPED_ERR_INVALID_ARGUMENT;
-    }
-    if (inside_read_scope || active_session) {
-        return MAPPED_ERR_REENTRANT;
-    }
-
-    const size_t length = strlen(path);
-    if (length >= SIZE_MAX - sizeof(write_session)) {
-        return MAPPED_ERR_INVALID_ARGUMENT;
-    }
-    write_session *scope = malloc(sizeof(*scope) + length + 1);
-    if (!scope) {
-        return MAPPED_ERR_IO;
-    }
-    char *saved_path = (char *)(scope + 1);
-    memcpy(saved_path, path, length + 1);
-    const int status = open_edit(saved_path, scope);
-    if (status != MAPPED_OK) {
-        free(scope);
-        return status;
-    }
-    active_session = scope;
-    return MAPPED_OK;
-}
-
-static int edit_in_scope(edit_kind kind, int64_t offset, const uint8_t *data, size_t size)
-{
-    write_session *scope = active_session;
-    if (!scope) {
-        return MAPPED_ERR_NO_WRITE_SESSION;
-    }
-    if (scope->status == MAPPED_OK) {
-        const edit_request edit = {kind, offset, data, size};
-        if (!valid_edit(&edit)) {
-            scope->status = MAPPED_ERR_INVALID_ARGUMENT;
-        } else if (size != 0) {
-            scope->status = edit_locked(scope, &edit);
-        }
-    }
-    return scope->status;
-}
-
-static int owner_write(int64_t offset, const uint8_t *data, size_t size)
-{
-    return edit_in_scope(OVERWRITE, offset, data, size);
-}
-
-static int owner_insert(int64_t offset, const uint8_t *data, size_t size)
-{
-    return edit_in_scope(INSERT, offset, data, size);
-}
-
-static int owner_erase(int64_t offset, size_t size)
-{
-    return edit_in_scope(ERASE, offset, NULL, size);
-}
-
-static int owner_write_end(void)
-{
-    write_session *scope = active_session;
-    if (!scope) {
-        return MAPPED_ERR_NO_WRITE_SESSION;
-    }
-    const int status = finish_edit(scope, true);
-    active_session = NULL;
-    free(scope);
-    return status;
-}
-
-// Process-wide dispatcher and first-use discovery
-
-typedef struct {
-    int (*read_begin)(const char *, mapped_read_scope_state *);
-    int (*read_end)(mapped_read_scope_state *);
-#if !defined(_WIN32)
-    const uint8_t *(*read_arm)(mapped_read_scope_state *);
-#endif
-    int (*write_begin)(const char *);
-    int (*write)(int64_t, const uint8_t *, size_t);
-    int (*insert)(int64_t, const uint8_t *, size_t);
-    int (*erase)(int64_t, size_t);
-    int (*write_end)(void);
-    int (*atomic_write)(const char *, int64_t, const uint8_t *, size_t);
-} mapped_dispatcher;
-
-// The endpoint name identifies this table layout. Each image has a table,
-// but only the image that owns the endpoint serves its table and runs I/O.
-static const mapped_dispatcher local_dispatcher = {
-    owner_read_begin, owner_read_end,
-#if !defined(_WIN32)
-    owner_read_arm,
-#endif
-    owner_write_begin, owner_write, owner_insert, owner_erase,
-    owner_write_end, owner_atomic_write
-};
-
-#if defined(_WIN32)
-enum { dispatcher_pipe_wait_ms = 5000 };
-static SRWLOCK discovery_mutex = SRWLOCK_INIT;
-static PVOID volatile cached_dispatcher;
-
-static DWORD WINAPI serve_dispatcher(void *context)
-{
-    const HANDLE pipe = context;
-    const DWORD pid = GetCurrentProcessId();
-    const mapped_dispatcher *reply = &local_dispatcher;
-    const DWORD reply_size = (DWORD)sizeof(reply);
-    for (;;) {
-        const int wait_failure = TEST_HOOK(TEST_LISTENER_WAIT, NULL, 0);
-        const BOOL connected = wait_failure >= 0 && ConnectNamedPipe(pipe, NULL);
-        const DWORD error = wait_failure < 0 ? (DWORD)-wait_failure : GetLastError();
-        if (!connected && error != ERROR_PIPE_CONNECTED) {
-            if (error == ERROR_INVALID_HANDLE) {
-                return 0;
-            }
-            const int reset_failure = TEST_HOOK(TEST_LISTENER_RESET, NULL, 0);
-            if (reset_failure < 0 ||
-                (!DisconnectNamedPipe(pipe) && GetLastError() != ERROR_PIPE_NOT_CONNECTED)) {
-                Sleep(10);
-            }
-            continue;
-        }
-        ULONG peer;
-        DWORD written;
-        if (GetNamedPipeClientProcessId(pipe, &peer) && peer == pid &&
-            WriteFile(pipe, &reply, reply_size, &written, NULL) && written == reply_size) {
-            // DisconnectNamedPipe discards unread bytes. A joining copy reads
-            // immediately, and the pipe cannot wait on a foreign process.
-            FlushFileBuffers(pipe);
-        }
-        DisconnectNamedPipe(pipe);
-    }
-}
-
-static const mapped_dispatcher *receive_dispatcher_pipe(HANDLE pipe, DWORD pid)
-{
-    ULONG peer;
-    DWORD received;
-    const mapped_dispatcher *result = NULL;
-    const DWORD reply_size = (DWORD)sizeof(result);
-    if (!GetNamedPipeServerProcessId(pipe, &peer) || peer != pid ||
-        !ReadFile(pipe, &result, reply_size, &received, NULL) || received != reply_size) {
-        return NULL;
-    }
-    return result;
-}
-
-static bool start_dispatcher_pipe(HANDLE pipe)
-{
-    if (TEST_FAILS(TEST_LISTENER_START, NULL, 0)) {
-        return false;
-    }
-    HMODULE image;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                            (const wchar_t *)(const void *)&local_dispatcher, &image)) {
-        return false;
-    }
-    const HANDLE thread = CreateThread(NULL, 0, serve_dispatcher, pipe, 0, NULL);
-    if (!thread) {
-        return false;
-    }
-    CloseHandle(thread);
-    return true;
-}
-
-static const mapped_dispatcher *discover_dispatcher(void)
-{
-    (void)TEST_HOOK(TEST_DISCOVER, NULL, 0);
-    wchar_t name[80];
-    const DWORD pid = GetCurrentProcessId();
-    if (swprintf(name, sizeof(name) / sizeof(name[0]), L"\\\\.\\pipe\\mapped-file-io-c-v2-%lu",
-                 (unsigned long)pid) < 0) {
-        return NULL;
-    }
-
-    for (;;) {
-        HANDLE pipe = CreateFileW(name, GENERIC_READ, 0, NULL, OPEN_EXISTING,
-                                  SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
-        if (pipe != INVALID_HANDLE_VALUE) {
-            const mapped_dispatcher *result = receive_dispatcher_pipe(pipe, pid);
-            CloseHandle(pipe);
-            return result;
-        }
-
-        const DWORD open_error = GetLastError();
-        if (open_error == ERROR_PIPE_BUSY) {
-            if (!WaitNamedPipeW(name, dispatcher_pipe_wait_ms) && GetLastError() != ERROR_FILE_NOT_FOUND) {
-                return NULL;
-            }
-            continue;
-        }
-        if (open_error != ERROR_FILE_NOT_FOUND) {
-            return NULL;
-        }
-
-        pipe = CreateNamedPipeW(name, PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                                PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1,
-                                (DWORD)sizeof(const mapped_dispatcher *), 0, 0, NULL);
-        if (pipe == INVALID_HANDLE_VALUE) {
-            const DWORD create_error = GetLastError();
-            if ((create_error == ERROR_ACCESS_DENIED || create_error == ERROR_PIPE_BUSY) &&
-                WaitNamedPipeW(name, dispatcher_pipe_wait_ms)) {
-                continue;
-            }
-            return NULL;
-        }
-
-        if (start_dispatcher_pipe(pipe)) {
-            return &local_dispatcher;
-        }
-        CloseHandle(pipe);
-        return NULL;
-    }
-}
-
-static const mapped_dispatcher *get_dispatcher(void)
-{
-    const mapped_dispatcher *result = InterlockedCompareExchangePointer(&cached_dispatcher, NULL, NULL);
-    if (!result) {
-        AcquireSRWLockExclusive(&discovery_mutex);
-        result = InterlockedCompareExchangePointer(&cached_dispatcher, NULL, NULL);
-        if (!result) {
-            result = discover_dispatcher();
-            InterlockedExchangePointer(&cached_dispatcher, (void *)result);
-        }
-        ReleaseSRWLockExclusive(&discovery_mutex);
-    }
-    return result;
-}
-#else
 enum { dispatcher_start_attempts = 5000 };
 static pthread_mutex_t discovery_mutex = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic(const mapped_dispatcher *) cached_dispatcher;
@@ -1897,11 +1319,11 @@ static socklen_t dispatcher_address(struct sockaddr_un *address)
     struct kinfo_proc process;
     size_t size = sizeof(process);
     if (length == 0 || length >= sizeof(temporary) ||
-        sysctl(query, sizeof(query) / sizeof(query[0]), &process, &size, NULL, 0) != 0 ||
+        sysctl(query, sizeof(query) / sizeof(query[0]), &process, &size, nullptr, 0) != 0 ||
         size != sizeof(process)) {
         return 0;
     }
-    const int written = snprintf(address->sun_path, sizeof(address->sun_path), "%smfio-v2-%x-%llx-%lx",
+    const int written = snprintf(address->sun_path, sizeof(address->sun_path), "%smfio-scope-%x-%llx-%lx",
                                  temporary, (unsigned)getpid(),
                                  (unsigned long long)process.kp_proc.p_starttime.tv_sec,
                                  (unsigned long)process.kp_proc.p_starttime.tv_usec);
@@ -1913,7 +1335,7 @@ static socklen_t dispatcher_address(struct sockaddr_un *address)
     return used;
 #else
     const int written = snprintf(address->sun_path + 1, sizeof(address->sun_path) - 1,
-                                 "mapped-file-io-c-v2-%ld", (long)getpid());
+                                 "mapped-file-scope-%ld", (long)getpid());
     if (written < 0 || (size_t)written >= sizeof(address->sun_path) - 1) {
         return 0;
     }
@@ -1951,7 +1373,7 @@ static bool pin_dispatcher_image(void)
     }
 #endif
     // Keep this loader reference for the lifetime of the process.
-    return dlopen(image.dli_fname, RTLD_NOW | RTLD_NOLOAD) != NULL;
+    return dlopen(image.dli_fname, RTLD_NOW | RTLD_NOLOAD) != nullptr;
 }
 
 static void *serve_dispatcher(void *context)
@@ -1959,23 +1381,22 @@ static void *serve_dispatcher(void *context)
     const int listener = (int)(intptr_t)context;
     const mapped_dispatcher *reply = &local_dispatcher;
     for (;;) {
-        const int wait_failure = TEST_HOOK(TEST_LISTENER_WAIT, NULL, 0);
 #if defined(__APPLE__)
-        const int connection = wait_failure < 0 ? -1 : accept(listener, NULL, NULL);
+        const int connection = accept(listener, nullptr, nullptr);
 #else
-        const int connection = wait_failure < 0 ? -1 : accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+        const int connection = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
 #endif
         if (connection < 0) {
-            const int error = wait_failure < 0 ? -wait_failure : errno;
+            const int error = errno;
             if (error == EINTR || error == ECONNABORTED) {
                 continue;
             }
             if (error == EBADF || error == ENOTSOCK || error == EINVAL) {
-                return NULL;
+                return nullptr;
             }
             // A failed accept must not strand the still-bound endpoint.
             const struct timespec delay = {.tv_nsec = 10000000};
-            nanosleep(&delay, NULL);
+            nanosleep(&delay, nullptr);
             continue;
         }
 
@@ -2005,7 +1426,7 @@ static void *serve_dispatcher(void *context)
             }
 #if defined(__APPLE__)
             if (sent == sizeof(reply)) {
-                (void)TEST_HOOK(TEST_DISPATCHER_SENT, NULL, 0);
+
                 // LOCAL_PEERPID requires a connected peer. Keep the socket open
                 // until the joining copy has checked the peer and read the reply.
                 struct pollfd peer = {.fd = connection, .events = POLLIN};
@@ -2033,9 +1454,6 @@ static int dispatcher_socket(void)
 
 static bool start_dispatcher_listener(int listener)
 {
-    if (TEST_FAILS(TEST_LISTENER_START, NULL, 0)) {
-        return false;
-    }
     if (!pin_dispatcher_image() || listen(listener, SOMAXCONN) != 0) {
         return false;
     }
@@ -2045,8 +1463,8 @@ static bool start_dispatcher_listener(int listener)
         return false;
     }
     pthread_t thread;
-    const int status = pthread_create(&thread, NULL, serve_dispatcher, (void *)(intptr_t)listener);
-    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    const int status = pthread_create(&thread, nullptr, serve_dispatcher, (void *)(intptr_t)listener);
+    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
     if (status != 0) {
         return false;
     }
@@ -2056,16 +1474,16 @@ static bool start_dispatcher_listener(int listener)
 
 static const mapped_dispatcher *receive_dispatcher(int connection)
 {
-    const mapped_dispatcher *result = NULL;
+    const mapped_dispatcher *result = nullptr;
 #if defined(__APPLE__)
-    (void)TEST_HOOK(TEST_DISPATCHER_CONNECTED, NULL, 0);
+
     const struct timeval timeout = {.tv_sec = 5};
     if (setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
-        return NULL;
+        return nullptr;
     }
 #else
     if (!dispatcher_peer_is_local(connection)) {
-        return NULL;
+        return nullptr;
     }
 #endif
     size_t received = 0;
@@ -2075,16 +1493,16 @@ static const mapped_dispatcher *receive_dispatcher(int connection)
             continue;
         }
         if (count <= 0) {
-            return NULL;
+            return nullptr;
         }
         received += (size_t)count;
     }
 #if defined(__APPLE__)
     // connect can complete before accept establishes the server's peer PID.
     // Read the reply first and authenticate the peer before using the pointer.
-    (void)TEST_HOOK(TEST_BEFORE_PEER_CHECK, NULL, 0);
+
     if (!dispatcher_peer_is_local(connection)) {
-        return NULL;
+        return nullptr;
     }
 #endif
     return result;
@@ -2092,11 +1510,10 @@ static const mapped_dispatcher *receive_dispatcher(int connection)
 
 static const mapped_dispatcher *discover_dispatcher(void)
 {
-    (void)TEST_HOOK(TEST_DISCOVER, NULL, 0);
     struct sockaddr_un address = {0};
     const socklen_t length = dispatcher_address(&address);
     if (length == 0) {
-        return NULL;
+        return nullptr;
     }
 
     // bind elects one owner. Retry only during the interval between bind and
@@ -2104,7 +1521,7 @@ static const mapped_dispatcher *discover_dispatcher(void)
     for (unsigned attempt = 0; attempt < dispatcher_start_attempts; ++attempt) {
         const int connection = dispatcher_socket();
         if (connection < 0) {
-            return NULL;
+            return nullptr;
         }
         if (connect(connection, (const struct sockaddr *)&address, length) == 0) {
             const mapped_dispatcher *result = receive_dispatcher(connection);
@@ -2117,22 +1534,17 @@ static const mapped_dispatcher *discover_dispatcher(void)
             continue;
         }
         if (connect_error != ENOENT && connect_error != ECONNREFUSED) {
-            return NULL;
+            return nullptr;
         }
 
         const int listener = dispatcher_socket();
         if (listener < 0) {
-            return NULL;
+            return nullptr;
         }
-#if defined(__APPLE__)
-        const int bind_failure = TEST_HOOK(TEST_DISPATCHER_BIND, NULL, 0);
-        const int bound = bind_failure < 0 ? -1 : bind(listener, (const struct sockaddr *)&address, length);
-#else
         const int bound = bind(listener, (const struct sockaddr *)&address, length);
-#endif
         if (bound != 0) {
 #if defined(__APPLE__)
-            const int bind_error = bind_failure < 0 ? -bind_failure : errno;
+            const int bind_error = errno;
             // Two binds can race after lookup and before the socket node is created.
             const bool already_bound = bind_error == EADDRINUSE || bind_error == EEXIST;
 #else
@@ -2140,10 +1552,10 @@ static const mapped_dispatcher *discover_dispatcher(void)
 #endif
             close(listener);
             if (!already_bound) {
-                return NULL;
+                return nullptr;
             }
             const struct timespec delay = {.tv_nsec = 1000000};
-            nanosleep(&delay, NULL);
+            nanosleep(&delay, nullptr);
             continue;
         }
 
@@ -2158,9 +1570,9 @@ static const mapped_dispatcher *discover_dispatcher(void)
 #if defined(__APPLE__)
         unlink(address.sun_path);
 #endif
-        return NULL;
+        return nullptr;
     }
-    return NULL;
+    return nullptr;
 }
 
 static const mapped_dispatcher *get_dispatcher(void)
@@ -2170,7 +1582,7 @@ static const mapped_dispatcher *get_dispatcher(void)
         pthread_mutex_lock(&discovery_mutex);
         result = atomic_load_explicit(&cached_dispatcher, memory_order_relaxed);
         if (!result) {
-            result = discover_dispatcher();
+            result = compatible(discover_dispatcher());
             atomic_store_explicit(&cached_dispatcher, result, memory_order_release);
         }
         pthread_mutex_unlock(&discovery_mutex);
@@ -2178,72 +1590,3 @@ static const mapped_dispatcher *get_dispatcher(void)
     return result;
 }
 #endif
-
-// Public API
-
-mapped_read_scope_state *mapped_read_scope_enter(const char *path, mapped_status *status,
-                                                mapped_read_scope_state *scope)
-{
-    const mapped_dispatcher *dispatcher = get_dispatcher();
-    const int result = dispatcher ? dispatcher->read_begin(path, scope) : MAPPED_ERR_IO;
-    if (result != MAPPED_OK) {
-        *status = (mapped_status)result;
-        return NULL;
-    }
-    scope->output = status;
-#if defined(_WIN32)
-    scope->result = MAPPED_OK;
-#else
-    // A fault skips the loop increment that records normal completion.
-    scope->result = MAPPED_ERR_MAPPING_FAULT;
-#endif
-    return scope;
-}
-
-void mapped_read_scope_leave(mapped_read_scope_state *scope)
-{
-    *scope->output = (mapped_status)get_dispatcher()->read_end(scope);
-}
-
-#if !defined(_WIN32)
-const uint8_t *mapped_read_scope_arm(mapped_read_scope_state *scope)
-{
-    return get_dispatcher()->read_arm(scope);
-}
-#endif
-
-int mapped_write_begin(const char *path)
-{
-    const mapped_dispatcher *dispatcher = get_dispatcher();
-    return dispatcher ? dispatcher->write_begin(path) : MAPPED_ERR_IO;
-}
-
-int mapped_write(int64_t offset, const uint8_t *data, size_t size)
-{
-    const mapped_dispatcher *dispatcher = get_dispatcher();
-    return dispatcher ? dispatcher->write(offset, data, size) : MAPPED_ERR_IO;
-}
-
-int mapped_insert(int64_t offset, const uint8_t *data, size_t size)
-{
-    const mapped_dispatcher *dispatcher = get_dispatcher();
-    return dispatcher ? dispatcher->insert(offset, data, size) : MAPPED_ERR_IO;
-}
-
-int mapped_erase(int64_t offset, size_t size)
-{
-    const mapped_dispatcher *dispatcher = get_dispatcher();
-    return dispatcher ? dispatcher->erase(offset, size) : MAPPED_ERR_IO;
-}
-
-int mapped_write_end(void)
-{
-    const mapped_dispatcher *dispatcher = get_dispatcher();
-    return dispatcher ? dispatcher->write_end() : MAPPED_ERR_IO;
-}
-
-int mapped_atomic_write(const char *path, int64_t offset, const uint8_t *data, size_t size)
-{
-    const mapped_dispatcher *dispatcher = get_dispatcher();
-    return dispatcher ? dispatcher->atomic_write(path, offset, data, size) : MAPPED_ERR_IO;
-}
