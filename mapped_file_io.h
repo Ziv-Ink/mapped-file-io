@@ -5,12 +5,12 @@
 #include <stdint.h>
 
 // For IO_ERROR, read errno (POSIX) or GetLastError() (Windows) immediately.
-// WRITE_UNCONFIRMED also preserves a native error when an OS call failed.
+// PARTIAL_WRITE and WRITE_UNCONFIRMED also preserve a native error when an OS call failed.
 typedef enum {
     // The operation completed successfully.
-    MAPPED_FILE_OK,
+    MAPPED_FILE_OK = 0,
     // A file or system operation failed.
-    MAPPED_FILE_IO_ERROR,
+    MAPPED_FILE_IO_ERROR ,
     // A guarded access to the mapping faulted.
     MAPPED_FILE_FAULT,
     // This thread already holds a scope, even if it is for another file.
@@ -24,39 +24,74 @@ typedef enum {
     // The platform lacks a supported atomic store width for this patch.
     MAPPED_FILE_UNSUPPORTED,
     // The atomic store may have happened, but its completion is unconfirmed.
-    MAPPED_FILE_WRITE_UNCONFIRMED
+    MAPPED_FILE_WRITE_UNCONFIRMED,
+    // An ordinary write failed after an edit may have changed the original.
+    MAPPED_FILE_PARTIAL_WRITE
 } mapped_file_status;
 
-// MAPPED_FILE_READ(path, status) { ... } MAPPED_FILE_END();
-// MAPPED_FILE_WRITE(path, status) { ... } MAPPED_FILE_END();
-// Either scope accepts an optional third argument, max_retries (nonnegative,
-// default 0). A recovered mapping fault can restart the block immediately on
-// a fresh acquisition of the path. Writes cannot replay after a potentially
-// modifying edit has begun. Keep the path string valid across attempts and
-// make other side effects safe to repeat. An older shared owner without
-// retry support returns the original fault.
-// Both declare status and skip the block if entry fails. Within this process,
-// scopes on the same file identity allow concurrent readers or one exclusive
-// writer. Once a writer queues, new readers of that file wait while active
-// readers finish. Scopes cannot nest on the same thread.
-// READ lends const uint8_t *data and size_t size for the block only. An empty
-// file gives data == nullptr and size == 0. WRITE enables the edits below.
-// A cached read can see the old mapping after path replacement. Publish read
-// results only after END reports OK. Keep tentative output local until then.
-// Exit checks file identity and size. Reads also check modification time.
-// Modified writes flush before validation and release.
-// Use braces around an enclosing conditional. Early return releases the scope,
-// but evaluates its return value before the final flush and validation. Return
-// status after END to report the final outcome.
-// Do not longjmp out. A mapping fault skips intervening frames.
+// Read example (inside a function returning mapped_file_status)
+//     uint8_t first;
+//     mapped_file_status status;
+//     MAPPED_FILE_READ(path, bytes, size, 1, status) {
+//         first = size ? bytes[0] : 0;
+//     } ON_ERROR {
+//         first = 0;
+//     }
+//     if (status == MAPPED_FILE_OK) *out = first;
+//     return status;
+//
+// The hook runs after release on every failed attempt, including entry failure.
+// Success skips it. Falling through retries eligible faults within the budget.
+// The output is assigned after each completed attempt, before any error hook.
+// On fallthrough from the hook, its enclosing scope restores its own status.
+//
+// Arguments and mapped bytes
+// MAPPED_FILE_READ(path, bytes_name, size_name, max_retries, status)
+// MAPPED_FILE_WRITE(path, bytes_name, size_name, max_retries, status[, backup_path])
+// Keep the path valid for all attempts. Both macros declare a const uint8_t *
+// and a size_t byte count inside the body. An empty file gives nullptr and zero.
+// Use the tracked edit functions below. WRITE updates both variables on resize.
+// Copies of the pointer, including interior pointers, expire on resize. If
+// remapping fails, WRITE clears both variables and the hook receives the error status.
+//
+// Validation and scope exit
+// A cached read can see the old mapping after path replacement. Exit checks
+// file identity and size. Reads also check modification time. Modified writes
+// flush before validation and release. Publish tentative results only after
+// successful exit, as in the example. Use braces around an enclosing conditional.
+// EXIT(error) exits the guarded body. RETRY(error) also requests a fresh attempt if safe.
+// Both take a non-OK status and run ON_ERROR after finalization. At the top
+// level of the body, break finishes normally. Do not return or goto out of the
+// body. On Windows, invoke EXIT and RETRY outside any additional SEH __try
+// inside the body. Inspect status or jump to caller cleanup after the scope.
+//
+// Faults and retries
+// A nonnegative max_retries (zero disables retries) allows that many immediate retries
+// after a replay-safe mapped-page fault or explicit retry request. A write that may have changed the
+// file cannot replay. Reset or overwrite tentative output on each attempt.
+// Own buffers and locks outside the body. A fault skips intervening frames,
+// so the body and its helpers must allow recovery without local cleanup.
+// Do not longjmp out. On POSIX, automatic locals changed after sigsetjmp need
+// volatile if read after a fault, EXIT, or RETRY before reassignment.
+//
+// Write backups
+// A backup path creates a flushed pre-edit copy before body entry. Relative
+// paths resolve beside the source. Existing backups are never overwritten.
+// A null path skips the backup. Interrupted or failed copies may leave an
+// incomplete backup. Keep external writers away from both files. Retries
+// reuse the original backup record.
+//
+// Concurrency and process lifetime
+// Each file identity admits multiple readers or one writer within the process.
+// Queued writers block new readers. Scopes cannot nest on one thread. POSIX
+// has 128 checkpoint slots. Entry waits when all are armed. Both normal
+// release and fault recovery return the slot for use by another thread.
 // Embedded copies share one process-lifetime owner. First use must be outside
 // loader callbacks. In a multithreaded POSIX fork child, use only after exec.
-// POSIX keeps one of 32 checkpoint slots per participating thread until thread
-// exit. When all slots are held, a new thread gets UNAVAILABLE even if idle
-// threads have already left their scopes.
-//
+
+// Write edits
 // Edits use byte offsets in the current file, including earlier edits in this
-// write scope. The first edit error carries through END and skips later edits.
+// write scope. The first edit error carries through scope exit and skips later edits.
 // Earlier edits can remain visible. A failed insert or erase can itself leave
 // a changed file size or shifted bytes. A nonzero copy requires count readable
 // bytes at source. A zero count does nothing if the offset is valid.
@@ -79,75 +114,130 @@ mapped_file_status mapped_file_atomic_overwrite(const char *path, uint64_t offse
 // Private scope plumbing. The immutable lease is safe across siglongjmp.
 // Mutable recovery and edit state belong to the owner's calling thread.
 typedef struct {
+    uint64_t id[3];
+    size_t size;
+    int64_t seconds;
+    uint32_t fraction;
+} mapped_file_detail_metadata;
+typedef struct {
+    const char *path;
+    bool complete;
+    mapped_file_detail_metadata original, copy;
+} mapped_file_detail_backup;
+
+typedef struct {
+    const char *path;
+    size_t remaining;
+    const char *backup_path;
+} mapped_file_detail_args;
+
+typedef enum {
+    mapped_file_detail_attempt,
+    mapped_file_detail_report,
+    mapped_file_detail_finished
+} mapped_file_detail_phase;
+
+typedef struct {
+    mapped_file_detail_args args;
+    mapped_file_detail_backup backup;
+    mapped_file_status status;
+    uint32_t native_error;
+    mapped_file_status *output;
+    mapped_file_detail_phase phase;
+    bool retry;
+} mapped_file_detail_scope;
+
+typedef struct {
     const void *owner;
     const uint8_t *bytes;
     size_t length;
-    mapped_file_status *result;
+    mapped_file_detail_scope *scope;
 } mapped_file_detail_lease;
 
-mapped_file_detail_lease mapped_file_detail_begin(const char *, bool, mapped_file_status *);
-void mapped_file_detail_end(mapped_file_detail_lease *);
-bool mapped_file_detail_can_retry(const mapped_file_detail_lease *);
+mapped_file_detail_lease mapped_file_detail_begin(mapped_file_detail_scope *, bool write);
+void mapped_file_detail_bind_write(const mapped_file_detail_lease *, const uint8_t **, size_t *);
+// On POSIX these values must survive a deliberate jump to the checkpoint.
+typedef struct {
+    mapped_file_status status;
+    uint32_t native_error;
+    bool retry;
+} mapped_file_detail_request;
 
-#define MAPPED_FILE_DETAIL_BEGIN(path, result, write, ...) \
-    mapped_file_status result; \
-    { \
-        const char *const mfio_path = (path); \
-        size_t mfio_remaining = 0 __VA_OPT__(+ (__VA_ARGS__)); \
-        mapped_file_status *const mfio_result = &(result); \
-        bool mfio_retry; \
-        do { \
-            mfio_retry = false; \
-            MAPPED_FILE_DETAIL_LEASE mfio_lease = \
-                mapped_file_detail_begin(mfio_path, (write), mfio_result); \
-            if (mfio_lease.owner) { MAPPED_FILE_DETAIL_TRY
-
-#define MAPPED_FILE_READ(path, result, ...) \
-    MAPPED_FILE_DETAIL_BEGIN(path, result, false __VA_OPT__(,) __VA_ARGS__) \
-    [[maybe_unused]] const uint8_t *const data = mfio_lease.bytes; \
-    [[maybe_unused]] const size_t size = mfio_lease.length; \
-    do
-
-#define MAPPED_FILE_WRITE(path, result, ...) \
-    MAPPED_FILE_DETAIL_BEGIN(path, result, true __VA_OPT__(,) __VA_ARGS__) do
-
-#define MAPPED_FILE_DETAIL_FAULT(status) \
-    *mfio_result = (status); \
-    mfio_retry = *mfio_result == MAPPED_FILE_FAULT && mfio_remaining != 0 && \
-                 mapped_file_detail_can_retry(&mfio_lease);
-
-#define MAPPED_FILE_DETAIL_FINISH() \
-    } while (mfio_retry && *mfio_result == MAPPED_FILE_FAULT && mfio_remaining--); }
+void mapped_file_detail_request_exit(volatile mapped_file_detail_request *, mapped_file_status, bool retry);
+void mapped_file_detail_end(mapped_file_detail_lease *, const volatile mapped_file_detail_request *);
+void mapped_file_detail_advance(mapped_file_detail_scope *);
 
 #if defined(_WIN32)
-
 #include <excpt.h>
 int mapped_file_detail_filter(const mapped_file_detail_lease *, const void *);
-#define MAPPED_FILE_DETAIL_LEASE mapped_file_detail_lease
+#define MAPPED_FILE_DETAIL_TRANSFER __leave
 #define MAPPED_FILE_DETAIL_TRY __try { __try {
-#define MAPPED_FILE_END()                                                          \
-    while (false); } __except (mapped_file_detail_filter(                          \
-        &mfio_lease, GetExceptionInformation())) { MAPPED_FILE_DETAIL_FAULT(MAPPED_FILE_FAULT); } \
-    } __finally { mapped_file_detail_end(&mfio_lease); } } MAPPED_FILE_DETAIL_FINISH()
-
+#define MAPPED_FILE_DETAIL_END \
+    } __except (mapped_file_detail_filter(&mfio_lease, GetExceptionInformation())) { \
+        mfio_scope.status = MAPPED_FILE_FAULT; \
+    } } __finally { mapped_file_detail_end(&mfio_lease, &mfio_request); }
 #else
-
 #include <setjmp.h>
 // SIGBUS must be unblocked. Installation requires the default disposition
 // or, on 64-bit Android, a recognized system crash handler for forwarding.
-// A fault follows POSIX siglongjmp rules for locals and async-signal safety.
 bool mapped_file_detail_arm(const mapped_file_detail_lease *, sigjmp_buf *);
 mapped_file_status mapped_file_detail_recover(const mapped_file_detail_lease *);
-#define MAPPED_FILE_DETAIL_LEASE                                                   \
-    mapped_file_detail_lease __attribute__((cleanup(mapped_file_detail_end)))
-#define MAPPED_FILE_DETAIL_TRY                                                     \
-    sigjmp_buf mfio_env;                                                           \
-    if (sigsetjmp(mfio_env, 0) != 0) {                                             \
-        MAPPED_FILE_DETAIL_FAULT(mapped_file_detail_recover(&mfio_lease));                    \
-    } else if (!mapped_file_detail_arm(&mfio_lease, &mfio_env)) {                  \
-        *mfio_result = MAPPED_FILE_UNAVAILABLE;                                   \
-    } else {
-#define MAPPED_FILE_END() while (false); } } MAPPED_FILE_DETAIL_FINISH()
+#include <pthread.h>
+void mapped_file_detail_cancel(void *);
 
+enum { mapped_file_detail_fault_jump = 1, mapped_file_detail_exit_jump = 2 };
+#define MAPPED_FILE_DETAIL_TRANSFER siglongjmp(mfio_env, mapped_file_detail_exit_jump)
+#define MAPPED_FILE_DETAIL_TRY \
+    pthread_cleanup_push(mapped_file_detail_cancel, &mfio_lease); \
+    sigjmp_buf mfio_env; \
+    switch (sigsetjmp(mfio_env, 0)) { \
+    case mapped_file_detail_fault_jump: \
+        mfio_scope.status = mapped_file_detail_recover(&mfio_lease); \
+        break; \
+    case mapped_file_detail_exit_jump: break; \
+    default: \
+        if (!mapped_file_detail_arm(&mfio_lease, &mfio_env)) { \
+            mfio_scope.status = MAPPED_FILE_UNAVAILABLE; \
+        } else {
+#define MAPPED_FILE_DETAIL_END \
+        } } pthread_cleanup_pop(0); mapped_file_detail_end(&mfio_lease, &mfio_request);
 #endif
+
+// Each attempt owns one lease. Its cleanup runs before advancing to the hook.
+#define MAPPED_FILE_DETAIL_BEGIN(source, write, retries, result, ...) \
+    for (mapped_file_detail_scope mfio_scope = {.args = {(source), (retries), __VA_ARGS__}, .output = &(result)}; \
+         mfio_scope.phase != mapped_file_detail_finished; mapped_file_detail_advance(&mfio_scope)) \
+        if (mfio_scope.phase == mapped_file_detail_attempt) { \
+            mapped_file_detail_lease mfio_lease = \
+                mapped_file_detail_begin(&mfio_scope, write); \
+            if (mfio_lease.owner) { \
+                volatile mapped_file_detail_request mfio_request = {}; \
+                MAPPED_FILE_DETAIL_TRY
+
+#define MAPPED_FILE_READ(path, bytes_name, size_name, retries, result) \
+    MAPPED_FILE_DETAIL_BEGIN(path, false, retries, result, nullptr) \
+    [[maybe_unused]] const uint8_t *const bytes_name = mfio_lease.bytes; \
+    [[maybe_unused]] const size_t size_name = mfio_lease.length; \
+    do
+
+#define MAPPED_FILE_WRITE(path, bytes_name, size_name, retries, result, ...) \
+    MAPPED_FILE_DETAIL_BEGIN(path, true, retries, result, __VA_ARGS__) \
+    const uint8_t *bytes_name = mfio_lease.bytes; \
+    size_t size_name = mfio_lease.length; \
+    mapped_file_detail_bind_write(&mfio_lease, &bytes_name, &size_name); \
+    do
+
+#define MAPPED_FILE_DETAIL_EXIT(reason, again) do { \
+    mapped_file_detail_request_exit(&mfio_request, (reason), (again)); \
+    MAPPED_FILE_DETAIL_TRANSFER; \
+} while (false)
+
+#define EXIT(reason) MAPPED_FILE_DETAIL_EXIT(reason, false)
+#define RETRY(reason) MAPPED_FILE_DETAIL_EXIT(reason, true)
+
+#define ON_ERROR \
+                while (false); MAPPED_FILE_DETAIL_END \
+            } \
+        } else
+
 #endif

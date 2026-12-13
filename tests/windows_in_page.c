@@ -39,31 +39,34 @@ static DWORD reconnect(HANDLE disk, const wchar_t *path)
 static int exercise(HANDLE disk, const wchar_t *wide_path, const char *path)
 {
     volatile int attempts = 0, byte = -1;
-    MAPPED_FILE_READ(path, read_status, 1) {
+    mapped_file_status read_status = MAPPED_FILE_OK;
+    MAPPED_FILE_READ(path, data, size, 1, read_status) {
         ++attempts;
-        if (size != file_size) return 1;
+        if (size != file_size) EXIT(MAPPED_FILE_IO_ERROR);
         observed_address = (ULONG_PTR)(data + offset);
         if (attempts == 1) {
             DWORD error = reconnect(disk, wide_path);
             if (error) {
                 fprintf(stderr, "Reconnecting the test VHD failed (%lu)\n", error);
-                return 1;
+                EXIT(MAPPED_FILE_IO_ERROR);
             }
         }
         byte = *(const volatile uint8_t *)(data + offset);
-    } MAPPED_FILE_END();
+    } ON_ERROR {}
     printf("pid=%lu attempts=%d exception=%08lx io_status=%08lx read=%d byte=%d\n",
            GetCurrentProcessId(), attempts, observed_code, io_status, read_status, byte);
     if (attempts != 2 || observed_code != EXCEPTION_IN_PAGE_ERROR || !io_status ||
         read_status != MAPPED_FILE_OK || byte != 'A') return 1;
 
-    MAPPED_FILE_WRITE(path, write_status) {
+    mapped_file_status write_status = MAPPED_FILE_OK;
+    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, write_status) {
         mapped_file_overwrite(offset, "B", 1);
-    } MAPPED_FILE_END();
+    } ON_ERROR {}
     byte = -1;
-    MAPPED_FILE_READ(path, verify_status) {
+    mapped_file_status verify_status = MAPPED_FILE_OK;
+    MAPPED_FILE_READ(path, data, size, 0, verify_status) {
         if (size == file_size) byte = data[offset];
-    } MAPPED_FILE_END();
+    } ON_ERROR {}
     printf("pid=%lu write=%d readback=%d byte=%d\n", GetCurrentProcessId(),
            write_status, verify_status, byte);
     return write_status != MAPPED_FILE_OK || verify_status != MAPPED_FILE_OK || byte != 'B';

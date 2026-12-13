@@ -13,29 +13,56 @@ over new readers. Scopes cannot nest on the same thread.
 
 mapped_file_status first_byte(const char *path, uint8_t *out)
 {
-    uint8_t value = 0;
-    MAPPED_FILE_READ(path, status, 1) {
-        value = size ? data[0] : 0;
-    } MAPPED_FILE_END();
+    mapped_file_status status;
+    uint8_t value;
+    MAPPED_FILE_READ(path, bytes, size, 1, status) {
+        value = size ? bytes[0] : 0;
+    } ON_ERROR {
+        value = 0;
+    }
     if (status == MAPPED_FILE_OK) *out = value;
     return status;
 }
 
 mapped_file_status replace_first_byte(const char *path, uint8_t value)
 {
-    MAPPED_FILE_WRITE(path, status) {
+    mapped_file_status status;
+    MAPPED_FILE_WRITE(path, bytes, size, 0, status) {
+        if (size == 0) EXIT(MAPPED_FILE_INVALID_ARGUMENT);
         mapped_file_overwrite(0, &value, 1);
-    } MAPPED_FILE_END();
+    } ON_ERROR {}
     return status;
 }
 ```
 
-A read lends `data` and `size` for the duration of the block. Check the final
-status before using its output. A write exposes `mapped_file_overwrite`,
-`mapped_file_insert`, and `mapped_file_erase` and flushes edits at scope exit.
-The optional third argument is the number of retries after a mapping fault.
-It defaults to zero. A retry reacquires the path and restarts the block.
-A write stops replaying once an edit may have changed the file.
+Both macros take the path, names for the byte pointer and size, a retry
+budget, and a status output. The pointer is read-only in both scopes. Make
+changes with `mapped_file_overwrite`, `mapped_file_insert`, or
+`mapped_file_erase`. Edits take effect in call order. After a resize, use the
+updated pointer and size and recompute any interior pointers.
+
+A budget of zero runs one attempt. A mapped-page fault or an explicit
+`RETRY(error)` can restart a replay-safe body within the budget. `EXIT(error)`
+ends the attempt without requesting a retry. Both take a non-OK status.
+A write that may already have changed the file cannot replay.
+`MAPPED_FILE_PARTIAL_WRITE` means an ordinary edit may have changed the file.
+
+`ON_ERROR` runs once per failed attempt after the library releases its
+resources, including when opening the file fails. Success skips the hook.
+Reset tentative results in the hook and publish them after checking the
+final status. For an I/O error, inspect `errno` on POSIX or `GetLastError()`
+on Windows. Finalization failures can override a requested exit status.
+
+Keep resources that require cleanup outside the guarded body. Use the scope
+exits for early failure and place outward jumps and returns after the scope.
+On POSIX, an automatic local modified after the checkpoint needs `volatile`
+if you read it after a mapping fault, `EXIT`, or `RETRY` before reassigning it.
+
+For a pre-edit backup, supply a sixth argument, for example
+`MAPPED_FILE_WRITE(path, bytes, size, 0, status, "before.bin")`. Relative
+backup paths resolve beside the source. The library creates, flushes, and
+verifies the copy before entering the body. An existing destination causes
+entry to fail. An interruption during copying may leave an incomplete backup.
 
 Use `mapped_file_atomic_overwrite` outside a scope for a patch that fits in
 one naturally aligned 4- or 8-byte word. `MAPPED_FILE_WRITE_UNCONFIRMED`
@@ -47,8 +74,9 @@ borrowed-pointer lifetimes, and signal requirements.
 
 Use a C23 compiler. On Windows use clang-cl with the Windows SDK and the
 MSVC build environment. CMake propagates the exception-handling options to
-callers. On POSIX the scope macros require compiler cleanup attributes and
-POSIX signal declarations.
+callers. On POSIX, enable POSIX signal and pthread declarations. The library
+consists of `mapped_file_io.c` and `mapped_file_io.h`. The files under
+`tests/` are used by the test suite.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

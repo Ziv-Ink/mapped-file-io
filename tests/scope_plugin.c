@@ -12,50 +12,55 @@ typedef void (*observer)(const uint8_t *, size_t);
 
 EXPORT int plugin_read(const char *path, observer visit)
 {
-    MAPPED_FILE_READ(path, result) {
+    mapped_file_status scope_status;
+    MAPPED_FILE_READ(path, data, size, 0, scope_status) {
         if (visit) visit(data, size);
-    } MAPPED_FILE_END();
-    return result;
+    } ON_ERROR {}
+    return scope_status;
 }
 
 EXPORT int plugin_patch(const char *path, uint8_t value)
 {
-    MAPPED_FILE_WRITE(path, result) {
+    mapped_file_status scope_status;
+    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, scope_status) {
         mapped_file_overwrite(0, &value, 1);
-    } MAPPED_FILE_END();
-    return result;
+    } ON_ERROR {}
+    return scope_status;
 }
 
 EXPORT int plugin_resize(const char *path)
 {
-    MAPPED_FILE_WRITE(path, result) {
+    mapped_file_status scope_status;
+    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, scope_status) {
         mapped_file_insert(0, "abc", 3);
         mapped_file_erase(1, 1);
-    } MAPPED_FILE_END();
-    return result;
+    } ON_ERROR {}
+    return scope_status;
 }
 
 EXPORT int plugin_early(const char *path)
 {
-    MAPPED_FILE_READ(path, result) {
-        return size > 0 ? 0 : 1;
-    } MAPPED_FILE_END();
-    return result;
+    mapped_file_status scope_status;
+    MAPPED_FILE_READ(path, data, size, 0, scope_status) {
+        if (!size) EXIT(MAPPED_FILE_INVALID_ARGUMENT);
+    } ON_ERROR {}
+    return scope_status;
 }
 
 // The POSIX fixture truncates a mapped page. Windows uses a controlled SEH
 // record to test the filter and unwinding independently of storage hardware.
 EXPORT int plugin_fault(const char *path)
 {
-    MAPPED_FILE_READ(path, result) {
+    mapped_file_status scope_status;
+    MAPPED_FILE_READ(path, data, size, 0, scope_status) {
 #ifdef _WIN32
         ULONG_PTR args[] = {0, (ULONG_PTR)data, 0};
         RaiseException(EXCEPTION_IN_PAGE_ERROR, 0, 3, args);
 #else
         if (truncate(path, 0) == 0) (void)*(volatile const uint8_t *)data;
 #endif
-    } MAPPED_FILE_END();
-    return result;
+    } ON_ERROR {}
+    return scope_status;
 }
 
 EXPORT int plugin_atomic(const char *path)
@@ -65,18 +70,20 @@ EXPORT int plugin_atomic(const char *path)
 
 EXPORT int plugin_empty_write(const char *path)
 {
-    MAPPED_FILE_WRITE(path, result) {
+    mapped_file_status scope_status;
+    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, scope_status) {
         break;
-    } MAPPED_FILE_END();
-    return result;
+    } ON_ERROR {}
+    return scope_status;
 }
 
 EXPORT int plugin_control(const char *path)
 {
-    MAPPED_FILE_READ(path, first) { continue; } MAPPED_FILE_END();
+    mapped_file_status first = MAPPED_FILE_OK;
+    MAPPED_FILE_READ(path, data, size, 0, first) { continue; } ON_ERROR {}
     if (first != MAPPED_FILE_OK) return first;
-    MAPPED_FILE_READ(path, second) { goto finished; } MAPPED_FILE_END();
-finished:
+    mapped_file_status second = MAPPED_FILE_OK;
+    MAPPED_FILE_READ(path, data, size, 0, second) { break; } ON_ERROR {}
     return second;
 }
 
@@ -84,12 +91,13 @@ finished:
 EXPORT int plugin_unrelated(const char *path)
 {
     __try {
-        MAPPED_FILE_READ(path, result) {
+        mapped_file_status scope_status;
+        MAPPED_FILE_READ(path, data, size, 0, scope_status) {
             // Exercise the native filter with an address outside the view.
             ULONG_PTR args[] = {0, (ULONG_PTR)data + size, 0};
             RaiseException(EXCEPTION_IN_PAGE_ERROR, 0, 3, args);
-        } MAPPED_FILE_END();
-        return result;
+        } ON_ERROR {}
+        return scope_status;
     } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
                     ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return -1;
@@ -100,9 +108,10 @@ EXPORT int plugin_unrelated(const char *path)
 #ifdef _WIN32
 EXPORT int plugin_erase_all(const char *path, size_t original_size)
 {
-    MAPPED_FILE_WRITE(path, result) {
+    mapped_file_status scope_status;
+    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, scope_status) {
         mapped_file_erase(0, original_size);
-    } MAPPED_FILE_END();
-    return result;
+    } ON_ERROR {}
+    return scope_status;
 }
 #endif
