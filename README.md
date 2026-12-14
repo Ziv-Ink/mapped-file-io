@@ -10,6 +10,7 @@ over new readers. Scopes cannot nest on the same thread.
 
 ```c
 #include "mapped_file_io.h"
+#include <stdio.h>
 
 mapped_file_status first_byte(const char *path, uint8_t *out)
 {
@@ -29,6 +30,9 @@ mapped_file_status replace_first_byte(const char *path, uint8_t value)
     mapped_file_status status;
     MAPPED_FILE_WRITE(path, status) {
         mapped_file_overwrite(0, &value, 1);
+    }
+    if (status) {
+        fprintf(stderr, "Write failed for %s (status %d)\n", path, (int)status);
     }
     return status;
 }
