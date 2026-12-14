@@ -15,7 +15,7 @@ OK, IO_ERROR, FAULT, NESTED, UNAVAILABLE = range(5)
 
 
 def load(path):
-    lib = ctypes.CDLL(path)
+    lib = ctypes.CDLL(path, use_last_error=os.name == "nt")
     lib.plugin_read.argtypes = [ctypes.c_char_p, observe]
     lib.plugin_patch.argtypes = [ctypes.c_char_p, ctypes.c_uint8]
     for name in ("plugin_fault", "plugin_early", "plugin_resize", "plugin_atomic",
@@ -91,7 +91,8 @@ def check(mode, libs, directory):
         assert third.plugin_unrelated(name) == -1
         third.plugin_erase_all.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
         with path.open("rb") as external, mmap.mmap(external.fileno(), 0, access=mmap.ACCESS_READ):
-            assert third.plugin_erase_all(name, 8192) == IO_ERROR
+            result = third.plugin_erase_all(name, 8192)
+            assert result == IO_ERROR, (result, ctypes.get_last_error(), path.stat().st_size)
         assert path.stat().st_size == 8192
     assert second.plugin_resize(name) == OK
     assert third.plugin_atomic(name) == OK

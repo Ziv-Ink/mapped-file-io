@@ -133,7 +133,9 @@ int main(int argc, char **argv)
     CHECK(fd >= 0 && ftruncate(fd, 8192) == 0);
     fputs("Loading plugins\n", stderr);
     first = load(argv[2]);
+    fputs("Loaded first plugin\n", stderr);
     second = load(argv[3]);
+    fputs("Loaded second plugin; starting dispatcher discovery\n", stderr);
     if (strcmp(argv[1], "race") == 0) {
         pthread_t a, b;
         CHECK(pthread_barrier_init(&discovery, nullptr, 2) == 0);
@@ -142,7 +144,9 @@ int main(int argc, char **argv)
         CHECK(pthread_join(a, nullptr) == 0 && pthread_join(b, nullptr) == 0);
         CHECK(pthread_barrier_destroy(&discovery) == 0);
     } else CHECK(first.read(path, nullptr) == MAPPED_FILE_OK);
+    fputs("Finished dispatcher discovery; loading incompatible plugin\n", stderr);
     plugin incompatible = load(argv[5]);
+    fputs("Loaded incompatible plugin\n", stderr);
     CHECK(incompatible.read(path, nullptr) == MAPPED_FILE_UNAVAILABLE);
     fputs("Exercising shared access\n", stderr);
     shared_access();
