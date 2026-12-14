@@ -89,6 +89,7 @@ def check(mode, libs, directory):
     if os.name == "nt":
         third.plugin_unrelated.argtypes = [ctypes.c_char_p]
         assert third.plugin_unrelated(name) == -1
+        assert third.plugin_read(name, empty) == OK
         third.plugin_erase_all.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
         with path.open("rb") as external, mmap.mmap(external.fileno(), 0, access=mmap.ACCESS_READ):
             result = third.plugin_erase_all(name, 8192)

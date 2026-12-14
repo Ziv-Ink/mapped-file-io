@@ -88,16 +88,21 @@ EXPORT int plugin_control(const char *path)
 }
 
 #ifdef _WIN32
+// Keep the catching frame separate so an unrelated fault has to unwind the read scope.
+__declspec(noinline) static int raise_unrelated(const char *path)
+{
+    mapped_file_status scope_status;
+    MAPPED_FILE_READ(path, data, size, 0, scope_status) {
+        ULONG_PTR args[] = {0, (ULONG_PTR)data + size, 0};
+        RaiseException(EXCEPTION_IN_PAGE_ERROR, 0, 3, args);
+    } ON_ERROR {}
+    return (int)scope_status;
+}
+
 EXPORT int plugin_unrelated(const char *path)
 {
     __try {
-        mapped_file_status scope_status;
-        MAPPED_FILE_READ(path, data, size, 0, scope_status) {
-            // Exercise the native filter with an address outside the view.
-            ULONG_PTR args[] = {0, (ULONG_PTR)data + size, 0};
-            RaiseException(EXCEPTION_IN_PAGE_ERROR, 0, 3, args);
-        } ON_ERROR {}
-        return (int)scope_status;
+        return raise_unrelated(path);
     } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
                     ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return -1;

@@ -43,10 +43,7 @@ jobs:
             config: Debug
             sanitizer: memory
             compiler: clang-18
-          - name: Linux GCC LeakSanitizer
-            runner: ubuntu-24.04
-            config: Debug
-            sanitizer: leak
+          # GCC's standalone runtime stalls during plugin loading on this runner.
           - name: Linux Clang LeakSanitizer
             runner: ubuntu-24.04
             config: Debug

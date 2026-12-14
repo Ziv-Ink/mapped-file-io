@@ -116,14 +116,14 @@ ctest --test-dir build-asan -C Debug --output-on-failure --no-tests=error
 
 The default sanitizer is `none`. Select `undefined`, `address`, `thread`, `leak`,
 or `memory` to run a diagnostic separately on a toolchain with that runtime.
-MemorySanitizer requires Linux Clang and runs the plugin tests in an instrumented
-C host. Plugin tests for address, thread, or leak instrumentation require Python
-development libraries so their host loads the runtime before opening the plugins.
-On Linux the plugin leak
-check runs after the test and before Python shuts down, with Python using the
-system allocator. The native fault tests need SIGBUS available to the library.
-CTest configures this for POSIX. Use `ASAN_OPTIONS=handle_sigbus=0` when
-running an Android ASan binary directly.
+MemorySanitizer requires Linux Clang. On Linux, both MemorySanitizer and
+standalone LeakSanitizer run plugin tests in an instrumented C host. The
+embedded Python host used by other sanitizer profiles requires Python
+development libraries so it can load the runtime before opening the plugins.
+On Linux, ASan checks for plugin leaks before Python shuts down, with Python
+using the system allocator. The native fault tests need SIGBUS available to
+the library. CTest configures this for POSIX. Use `ASAN_OPTIONS=handle_sigbus=0`
+when running an Android ASan binary directly.
 
 On Windows, use an x64 Visual Studio developer shell with clang-cl. Both
 `address` and `undefined` exercise the full suite, including the optional VHD test.
