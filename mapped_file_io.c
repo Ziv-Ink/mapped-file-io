@@ -241,6 +241,10 @@ static void dispose_locked(entry *e)
 
 static void cache_locked(entry *e)
 {
+#ifdef _WIN32
+    // An idle mapped view would prevent callers from deleting or truncating the file.
+    (void)e;
+#else
     if (e->cached || !e->baseline.size) return;
     size_t count = 0;
     entry *victim = nullptr;
@@ -253,6 +257,7 @@ static void cache_locked(entry *e)
         e->cached = true;
         if (count >= 32) dispose_locked(victim);
     }
+#endif
 }
 
 static mapped_file_status validate(entry *e, const metadata *now, bool time, bool *stale)

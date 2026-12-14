@@ -60,21 +60,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install full-disk test dependency
-        if: runner.os == 'Linux' && matrix.sanitizer == 'none'
-        run: command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
       - name: Configure
         env:
           CC: ${{ matrix.compiler || (runner.os == 'Linux' && 'gcc-14' || 'clang') }}
         run: >-
           cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.config }}
           -DMAPPED_FILE_IO_SANITIZER=${{ matrix.sanitizer }}
-          ${{ runner.os == 'Linux' && matrix.sanitizer == 'none' && '-DMAPPED_FILE_IO_TEST_FULL_DISK=ON' || '' }}
           -DMAPPED_FILE_IO_TEST_OPENMP=${{ runner.os == 'Linux' && (matrix.sanitizer == 'none' || matrix.sanitizer == 'address,undefined') && 'ON' || 'OFF' }}
       - name: Build
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Test with a full disk
+        if: runner.os == 'Linux' && matrix.sanitizer == 'none'
+        run: |
+          mount_dir=$(mktemp -d)
+          trap 'sudo umount "$mount_dir" && rmdir "$mount_dir"' EXIT
+          sudo mount -t tmpfs -o "size=8m,uid=$(id -u),gid=$(id -g),mode=0700,nodev,nosuid,noexec" tmpfs "$mount_dir"
+          (
+            cd "$mount_dir"
+            python3 "$GITHUB_WORKSPACE/tests/full_disk.py" --mounted "$GITHUB_WORKSPACE/build/scope_failures_test"
+          )
 
   windows:
     name: Windows x64 strict (${{ matrix.sanitizer }})

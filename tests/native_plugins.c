@@ -131,6 +131,7 @@ int main(int argc, char **argv)
     CHECK(argc == 6);
     int fd = mkstemp(path);
     CHECK(fd >= 0 && ftruncate(fd, 8192) == 0);
+    fputs("Loading plugins\n", stderr);
     first = load(argv[2]);
     second = load(argv[3]);
     if (strcmp(argv[1], "race") == 0) {
@@ -143,10 +144,12 @@ int main(int argc, char **argv)
     } else CHECK(first.read(path, nullptr) == MAPPED_FILE_OK);
     plugin incompatible = load(argv[5]);
     CHECK(incompatible.read(path, nullptr) == MAPPED_FILE_UNAVAILABLE);
+    fputs("Exercising shared access\n", stderr);
     shared_access();
     char bytes[6];
     CHECK(pread(fd, bytes, 1, 0) == 1 && bytes[0] == 'A');
     CHECK(dlclose(first.handle) == 0);
+    fputs("Exercising the pinned owner after unloading the first plugin\n", stderr);
     plugin third = load(argv[4]);
     CHECK(third.early(path) == MAPPED_FILE_OK && third.control(path) == MAPPED_FILE_OK);
     struct stat before, after;
@@ -161,5 +164,6 @@ int main(int argc, char **argv)
     CHECK(second.read(path, nullptr) == MAPPED_FILE_OK);
     CHECK(dlclose(incompatible.handle) == 0 && dlclose(third.handle) == 0 && dlclose(second.handle) == 0);
     CHECK(close(fd) == 0 && unlink(path) == 0);
+    fputs("Plugin checks and cleanup finished\n", stderr);
     return 0;
 }
