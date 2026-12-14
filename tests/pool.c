@@ -503,7 +503,7 @@ static void edits(void)
     CHECK(readback == MAPPED_FILE_OK);
     CHECK(link("ops", "ops-hard") == 0 || errno == EPERM || errno == EACCES ||
           errno == EOPNOTSUPP);
-    const char *alias = access("ops-hard", F_OK) == 0 ? "ops-hard" : "./ops";
+    const char *volatile alias = access("ops-hard", F_OK) == 0 ? "ops-hard" : "./ops";
     mapped_file_status before = MAPPED_FILE_OK;
     MAPPED_FILE_READ(alias, data, size, 0, before) { CHECK(size == 5); } ON_ERROR {}
     CHECK(before == MAPPED_FILE_OK);

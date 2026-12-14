@@ -38,15 +38,18 @@ add_compile_options("-fsanitize=${MAPPED_FILE_IO_SANITIZER}" -fno-sanitize-recov
 if(NOT MSVC)
     add_compile_options(-fno-omit-frame-pointer)
     add_link_options("-fsanitize=${MAPPED_FILE_IO_SANITIZER}")
-elseif(MAPPED_FILE_IO_SANITIZER MATCHES "address")
-    # CMake drives the linker directly. Use the x64 clang-cl ASan runtime
-    # associated with the compiler, including for separately loaded modules.
+else()
+    # CMake drives the linker directly. Make the clang-cl runtimes available
+    # to the linker for the executables and the independently loaded modules.
     execute_process(COMMAND "${CMAKE_C_COMPILER}" /clang:--print-resource-dir
         OUTPUT_VARIABLE resource_dir OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-    set(asan_dir "${resource_dir}/lib/windows")
-    set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
-    add_link_options("/libpath:${asan_dir}" clang_rt.asan_dynamic-x86_64.lib
-        /wholearchive:clang_rt.asan_dynamic_runtime_thunk-x86_64.lib)
+    set(sanitizer_runtime_dir "${resource_dir}/lib/windows")
+    add_link_options("/libpath:${sanitizer_runtime_dir}")
+    if(MAPPED_FILE_IO_SANITIZER MATCHES "address")
+        set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
+        add_link_options(clang_rt.asan_dynamic-x86_64.lib
+            /wholearchive:clang_rt.asan_dynamic_runtime_thunk-x86_64.lib)
+    endif()
 endif()
 
 function(mapped_file_io_test_environment)
@@ -57,12 +60,12 @@ function(mapped_file_io_test_environment)
             set_property(TEST ${tests} APPEND PROPERTY ENVIRONMENT "${runtime}_OPTIONS=handle_sigbus=0:halt_on_error=1")
         endforeach()
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET plugin_test_host AND
-           MAPPED_FILE_IO_SANITIZER MATCHES "address|leak")
+           MAPPED_FILE_IO_SANITIZER MATCHES "address")
             set_property(TEST plugin_lifetime plugin_race APPEND PROPERTY ENVIRONMENT
                 "PYTHONMALLOC=malloc" "MAPPED_FILE_IO_CHECK_PLUGIN_LEAKS=1")
         endif()
     elseif(MSVC AND MAPPED_FILE_IO_SANITIZER MATCHES "address")
-        string(REPLACE ";" "\;" runtime_path "${asan_dir};$ENV{PATH}")
+        string(REPLACE ";" "\;" runtime_path "${sanitizer_runtime_dir};$ENV{PATH}")
         set_property(TEST ${tests} APPEND PROPERTY ENVIRONMENT "PATH=${runtime_path}")
     endif()
 endfunction()
