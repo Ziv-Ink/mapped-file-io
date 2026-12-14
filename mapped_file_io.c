@@ -314,6 +314,55 @@ static void restore_scope_cancellation(int previous)
 }
 #endif
 
+static mapped_file_status upgrade_writer_handle(entry *e, uint32_t *error)
+{
+#if defined(MAPPED_FILE_TEST_HOOKS) && !defined(_WIN32) && !defined(__ANDROID__)
+    mapped_file_test_before_upgrade();
+#endif
+    intptr_t upgrade;
+    metadata info;
+    *error = open_native(active.path, writable, &upgrade, &info);
+    if (*error) return MAPPED_FILE_IO_ERROR;
+    if (!same_identity(&info, &e->baseline)) {
+        close_native(upgrade);
+        return MAPPED_FILE_CHANGED;
+    }
+    *error = unmap_native(e);
+    if (*error) {
+        close_native(upgrade);
+        return MAPPED_FILE_IO_ERROR;
+    }
+    close_native(e->file);
+    e->file = upgrade;
+    e->writable = true;
+    return MAPPED_FILE_OK;
+}
+
+static mapped_file_status lock_writer_and_refresh(entry *e, uint32_t *error)
+{
+    if (!e->writable) {
+        mapped_file_status status = upgrade_writer_handle(e, error);
+        if (status != MAPPED_FILE_OK) return status;
+    }
+    *error = set_writer_lock(e->file, true);
+    if (*error) return MAPPED_FILE_IO_ERROR;
+    active.file_locked = true;
+
+    metadata info;
+    *error = inspect_path(active.path, &info);
+    if (*error) return MAPPED_FILE_IO_ERROR;
+    if (!same_identity(&info, &e->baseline)) return MAPPED_FILE_CHANGED;
+    if (info.size != e->baseline.size) {
+        *error = unmap_native(e);
+        if (*error) return MAPPED_FILE_IO_ERROR;
+    }
+    // Directory lookups may read the identity while the writer holds the file.
+    e->baseline.size = info.size;
+    e->baseline.seconds = info.seconds;
+    e->baseline.fraction = info.fraction;
+    return MAPPED_FILE_OK;
+}
+
 static mapped_file_status owner_begin(const char *path, bool write,
                                       const uint8_t **bytes, size_t *length, uint32_t *error)
 {
@@ -404,55 +453,21 @@ static mapped_file_status owner_begin(const char *path, bool write,
 
     // 2. Prepare the mapping with the directory unlocked. The reservation
     // keeps the entry alive and gives a creator or writer exclusive access.
-    bool stale = false;
-    if (write && !e->writable) {
-#if defined(MAPPED_FILE_TEST_HOOKS) && !defined(_WIN32) && !defined(__ANDROID__)
-        mapped_file_test_before_upgrade();
-#endif
-        intptr_t upgrade;
-        *error = open_native(active.path, writable, &upgrade, &info);
-        if (!*error) {
-            if (!same_identity(&info, &e->baseline)) status = MAPPED_FILE_CHANGED;
-            else if (!(*error = unmap_native(e))) {
-                close_native(e->file);
-                e->file = upgrade;
-                e->writable = true;
-                upgrade = -1;
-            }
-            if (upgrade != -1) close_native(upgrade);
-        }
-    }
-    if (write && !*error && status == MAPPED_FILE_OK) {
-        *error = set_writer_lock(e->file, true);
-        active.file_locked = !*error;
-        if (!*error) *error = inspect_path(active.path, &info);
-        if (!*error) {
-            if (!same_identity(&info, &e->baseline)) status = MAPPED_FILE_CHANGED;
-            else {
-                if (info.size != e->baseline.size) *error = unmap_native(e);
-                if (!*error) {
-                    e->baseline.size = info.size;
-                    e->baseline.seconds = info.seconds;
-                    e->baseline.fraction = info.fraction;
-                }
-            }
-        }
-    }
-    if (!e->bytes && !*error && status == MAPPED_FILE_OK && (write || create))
+    if (write) status = lock_writer_and_refresh(e, error);
+    if (status == MAPPED_FILE_OK && !e->bytes && (write || create)) {
         *error = map_native(e);
-    if (*error || status != MAPPED_FILE_OK) {
-        stale = true;
-        if (active.file_locked) set_writer_lock(e->file, false);
+        if (*error) status = MAPPED_FILE_IO_ERROR;
     }
+    if (status != MAPPED_FILE_OK && active.file_locked) set_writer_lock(e->file, false);
 
     // 3. Relock the directory to publish the mapping or undo the reservation.
     lock_directory();
-    if (*error || status != MAPPED_FILE_OK) {
+    if (status != MAPPED_FILE_OK) {
         forget_path(e);
-        e->retired |= stale || create;
+        e->retired = true;
         if (!write) --e->readers;
         e->writer = false;
-        if (!e->readers && (e->retired || !e->cached)) dispose_locked(e);
+        if (!e->readers) dispose_locked(e);
         else wake_file(e->waiters);
     } else {
         cache_locked(e);
@@ -461,10 +476,9 @@ static mapped_file_status owner_begin(const char *path, bool write,
         *length = e->baseline.size;
     }
     unlock_directory();
-    if (*error || status != MAPPED_FILE_OK) {
+    if (status != MAPPED_FILE_OK) {
         free(active.path);
         memset(&active, 0, sizeof active);
-        if (*error) status = MAPPED_FILE_IO_ERROR;
     }
 #if !defined(_WIN32) && !defined(__ANDROID__)
     if (previous_cancel_state != -1) restore_scope_cancellation(previous_cancel_state);
@@ -541,14 +555,13 @@ static uint32_t flush_full(const entry *e)
     return flush_file(e, &range, e->bytes ? 1 : 0);
 }
 
-static mapped_file_status owner_finish_attempt(mapped_file_status status, mapped_file_status requested,
-                                               bool *retry, uint32_t *error)
+static mapped_file_status release_scope(mapped_file_status status, bool retry_requested, uint32_t *error)
 {
     entry *e = active.file;
     disarm_native();
     metadata now = {};
     bool stale = (active.write && status != MAPPED_FILE_OK) || active.fault || active.edit_error ||
-                 (*retry && !active.dirty && !active.failure);
+                 (retry_requested && !active.dirty && !active.failure);
     bool forget = status == MAPPED_FILE_CHANGED;
     if (active.edit_error) *error = active.edit_error;
     if (status == MAPPED_FILE_OK && !active.fault) {
@@ -595,10 +608,12 @@ static mapped_file_status owner_finish_attempt(mapped_file_status status, mapped
         dispose_locked(e);
     else if (!e->readers) wake_file(e->waiters);
     unlock_directory();
-    // Decide replay before translating the requested status or clearing TLS.
-    *retry = !active.dirty && !active.failure &&
-             ((active.fault && status == MAPPED_FILE_FAULT) ||
-              (*retry && !active.fault && status == MAPPED_FILE_OK));
+    return status;
+}
+
+static mapped_file_status final_status(mapped_file_status status, mapped_file_status requested,
+                                       uint32_t *error)
+{
     if (status == MAPPED_FILE_OK)
         status = active.fault ? MAPPED_FILE_FAULT : requested;
     if (active.failure) {
@@ -606,9 +621,22 @@ static mapped_file_status owner_finish_attempt(mapped_file_status status, mapped
         if (active.edit_error) *error = active.edit_error;
     }
     if (active.atomic_store_attempted && (status != MAPPED_FILE_OK || active.fault))
-        status = MAPPED_FILE_WRITE_UNCONFIRMED;
-    else if (active.dirty && status != MAPPED_FILE_OK && !active.atomic_operation)
-        status = MAPPED_FILE_PARTIAL_WRITE;
+        return MAPPED_FILE_WRITE_UNCONFIRMED;
+    if (active.dirty && status != MAPPED_FILE_OK && !active.atomic_operation)
+        return MAPPED_FILE_PARTIAL_WRITE;
+    return status;
+}
+
+static mapped_file_status finish_scope(mapped_file_status status, mapped_file_status requested,
+                                       bool retry_requested, bool *can_retry, uint32_t *error)
+{
+    status = release_scope(status, retry_requested, error);
+    if (can_retry) {
+        *can_retry = !active.dirty && !active.failure &&
+                     ((active.fault && status == MAPPED_FILE_FAULT) ||
+                      (retry_requested && !active.fault && status == MAPPED_FILE_OK));
+    }
+    status = final_status(status, requested, error);
     for (size_t i = 0; i < active.count; ++i) free(active.edits[i].payload);
     free(active.edits);
     free(active.plan.pieces);
@@ -619,8 +647,13 @@ static mapped_file_status owner_finish_attempt(mapped_file_status status, mapped
 
 static mapped_file_status owner_end(mapped_file_status status, uint32_t *error)
 {
-    bool retry = false;
-    return owner_finish_attempt(status, MAPPED_FILE_OK, &retry, error);
+    return finish_scope(status, MAPPED_FILE_OK, false, nullptr, error);
+}
+
+static mapped_file_status owner_finish_attempt(mapped_file_status status, mapped_file_status requested,
+                                               bool *retry, uint32_t *error)
+{
+    return finish_scope(status, requested, *retry, retry, error);
 }
 
 // A mapped load can fault while preparing the word. Keep the marker between

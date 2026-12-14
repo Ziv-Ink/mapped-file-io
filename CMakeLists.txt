@@ -34,6 +34,13 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(mixed_edits_test tests/mixed_edits.c)
     target_link_libraries(mixed_edits_test PRIVATE mapped_file_io)
     add_test(NAME mixed_edits COMMAND mixed_edits_test)
+    # The runtime suite uses both valid writer forms. This call must fail to compile.
+    add_library(write_extra_argument OBJECT EXCLUDE_FROM_ALL tests/write_extra_argument.c)
+    target_link_libraries(write_extra_argument PRIVATE mapped_file_io)
+    add_test(NAME reject_extra_write_argument COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}"
+        --config $<CONFIG> --target write_extra_argument)
+    set_tests_properties(reject_extra_write_argument PROPERTIES
+        PASS_REGULAR_EXPRESSION "too many arguments|passed 2 arguments|too many actual parameters")
     if(UNIX)
         add_executable(scope_pool_test tests/pool.c)
         target_link_libraries(scope_pool_test PRIVATE mapped_file_io)

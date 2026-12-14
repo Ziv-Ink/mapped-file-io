@@ -211,10 +211,11 @@ enum { mapped_file_detail_fault_jump = 1, mapped_file_detail_exit_jump = 2 };
     [[maybe_unused]] const size_t size_name = mfio_lease.length; \
     do
 
-#define MAPPED_FILE_DETAIL_FIRST(first, ...) first
+#define MAPPED_FILE_DETAIL_BACKUP() nullptr
+#define MAPPED_FILE_DETAIL_BACKUP_PATH(path) (path)
 #define MAPPED_FILE_WRITE(path_arg, result, ...) \
     for (mapped_file_detail_writer mfio_writer MAPPED_FILE_DETAIL_WRITE_CLEANUP = mapped_file_detail_write_begin( \
-             (path_arg), &(result), MAPPED_FILE_DETAIL_FIRST(__VA_ARGS__ __VA_OPT__(,) nullptr)); \
+             (path_arg), &(result), MAPPED_FILE_DETAIL_BACKUP ## __VA_OPT__(_PATH)(__VA_ARGS__)); \
          mfio_writer.owner; mapped_file_detail_commit(&mfio_writer)) \
         for (bool mfio_body = true; mfio_body; mfio_body = false)
 
