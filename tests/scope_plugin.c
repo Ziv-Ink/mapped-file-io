@@ -102,6 +102,21 @@ __declspec(noinline) static int raise_unrelated(const char *path)
 EXPORT int plugin_unrelated(const char *path)
 {
     __try {
+        mapped_file_status scope_status;
+        MAPPED_FILE_READ(path, data, size, 0, scope_status) {
+            ULONG_PTR args[] = {0, (ULONG_PTR)data + size, 0};
+            RaiseException(EXCEPTION_IN_PAGE_ERROR, 0, 3, args);
+        } ON_ERROR {}
+        return (int)scope_status;
+    } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                    ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return -1;
+    }
+}
+
+EXPORT int plugin_unrelated_across_frame(const char *path)
+{
+    __try {
         return raise_unrelated(path);
     } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
                     ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {

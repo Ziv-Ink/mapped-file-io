@@ -473,10 +473,10 @@ static void validation(void)
     CHECK(primed == MAPPED_FILE_OK);
     make_file("new-file", 16);
     CHECK(rename("new-file", "cached") == 0);
-    volatile size_t observed = 0;
     mapped_file_status old = MAPPED_FILE_OK;
-    MAPPED_FILE_READ("cached", data, size, 0, old) { observed = size; } ON_ERROR {}
-    CHECK(old == MAPPED_FILE_CHANGED && observed == 8);
+    MAPPED_FILE_READ("cached", data, size, 0, old) { abort(); } ON_ERROR {}
+    CHECK(old == MAPPED_FILE_CHANGED);
+    volatile size_t observed = 0;
     mapped_file_status fresh = MAPPED_FILE_OK;
     MAPPED_FILE_READ("cached", data, size, 0, fresh) { observed = size; } ON_ERROR {}
     CHECK(fresh == MAPPED_FILE_OK && observed == 16 && unlink("cached") == 0);
@@ -567,14 +567,17 @@ static void eviction(void)
     mapped_file_status extra = MAPPED_FILE_OK;
     MAPPED_FILE_READ("extra", data, size, 0, extra) { CHECK(size == 1); } ON_ERROR {}
     CHECK(extra == MAPPED_FILE_OK && unlink("extra") == 0);
+    CHECK(truncate("cache-0", 2) == 0 && truncate("cache-1", 2) == 0);
+    mapped_file_status retained = MAPPED_FILE_OK;
+    MAPPED_FILE_READ("cache-1", data, size, 0, retained) { CHECK(size == 1); } ON_ERROR {}
+    CHECK(retained == MAPPED_FILE_CHANGED);
+    mapped_file_status evicted = MAPPED_FILE_OK;
+    MAPPED_FILE_READ("cache-0", data, size, 0, evicted) { CHECK(size == 2); } ON_ERROR {}
+    CHECK(evicted == MAPPED_FILE_OK);
     for (int i = 0; i < 32; ++i) {
         snprintf(key, sizeof key, "cache-%d", i);
         CHECK(unlink(key) == 0);
     }
-    bool ran = false;
-    mapped_file_status retained = MAPPED_FILE_OK;
-    MAPPED_FILE_READ("cache-1", data, size, 0, retained) { ran = true; } ON_ERROR {}
-    CHECK(ran && retained == MAPPED_FILE_IO_ERROR && errno == ENOENT);
     mapped_file_status missing = MAPPED_FILE_OK;
     MAPPED_FILE_READ("cache-0", data, size, 0, missing) { abort(); } ON_ERROR {}
     CHECK(missing == MAPPED_FILE_IO_ERROR && errno == ENOENT);

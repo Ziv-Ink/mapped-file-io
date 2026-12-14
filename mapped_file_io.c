@@ -109,7 +109,7 @@ static uint32_t native_error(void);
 static void restore_error(uint32_t);
 static void lock_directory(void);
 static void unlock_directory(void);
-static uint32_t wait_file(wait_queue **slot, entry *pending, intptr_t opened);
+static uint32_t wait_file(wait_queue **slot, entry *pending, intptr_t opened, int cancel_state);
 static bool reserve_checkpoint(void);
 static mapped_file_status owner_end(mapped_file_status, uint32_t *);
 static void wake_file(wait_queue *queue);
@@ -122,6 +122,7 @@ extern uint32_t mapped_file_test_flush_error(void);
 extern void mapped_file_test_after_flush(void);
 #if !defined(_WIN32) && !defined(__ANDROID__)
 extern void mapped_file_test_before_upgrade(void);
+extern void mapped_file_test_before_dispose(void);
 #endif
 extern uint32_t mapped_file_test_backup_copy(void);
 #ifndef _WIN32
@@ -186,13 +187,20 @@ static bool bind_path(entry *e, const char *path)
     return true;
 }
 
+static void remove_binding(binding **link)
+{
+    binding *old = *link;
+    if (old) {
+        *link = old->next;
+        free(old);
+    }
+}
+
 static void forget_path(entry *e)
 {
     binding **p = path_link(e, active.path);
     if (*p && (*p)->generation == active.generation) {
-        binding *old = *p;
-        *p = old->next;
-        free(old);
+        remove_binding(p);
     }
 }
 
@@ -224,13 +232,14 @@ static void dispose_locked(entry *e)
     e->writer = e->retired = true;
     e->cached = false;
     unlock_directory();
+#if defined(MAPPED_FILE_TEST_HOOKS) && !defined(_WIN32) && !defined(__ANDROID__)
+    mapped_file_test_before_dispose();
+#endif
     unmap_native(e);
     close_native(e->file);
     lock_directory();
     while (e->paths) {
-        binding *old = e->paths;
-        e->paths = old->next;
-        free(old);
+        remove_binding(&e->paths);
     }
     e->file = -1;
     e->bytes = nullptr;
@@ -383,26 +392,32 @@ static mapped_file_status owner_begin(const char *path, bool write,
     if (*error) return MAPPED_FILE_IO_ERROR;
     intptr_t opened = -1;
     metadata info = {};
-    entry *e;
     bool create = false;
     entry *pending = nullptr;
     mapped_file_status status = MAPPED_FILE_OK;
-
+    int previous_cancel_state = 0;
 #if !defined(_WIN32) && !defined(__ANDROID__)
-    int previous_cancel_state = -1;
+    // Keep handles and reservations consistent until the lease can be released
+    // by a cleanup handler. The admission wait remains a cancellation point.
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous_cancel_state);
 #endif
 
-    // 1. Reserve the entry under the directory lock. The loop drops the lock
-    // to open a file, close a spare handle, or sleep while waiting for entry.
+    // 1. Check path access for each attempt before reusing a pooled mapping.
     lock_directory();
     for (;;) {
-        e = path_entry(active.path);
-        if (!e && opened == -1) {
+        if (opened == -1) {
             unlock_directory();
             *error = open_native(active.path, write ? writable : readable, &opened, &info);
             lock_directory();
-            if (*error) break;
-            continue;
+            if (*error) {
+                break;
+            }
+        }
+        entry *e = path_entry(active.path);
+        if (e && !same_identity(&e->baseline, &info)) {
+            remove_binding(path_link(e, active.path));
+            status = MAPPED_FILE_CHANGED;
+            break;
         }
         if (!e) e = identity_entry(&info);
         if (pending && pending != e) {
@@ -415,14 +430,14 @@ static mapped_file_status owner_begin(const char *path, bool write,
                 pending = e;
                 ++e->waiting_writers;
             }
-            *error = wait_file(&e->waiters, pending, opened);
-            if (*error) break;
-            if (opened != -1) {
-                unlock_directory();
-                close_native(opened);
-                opened = -1;
-                lock_directory();
+            *error = wait_file(&e->waiters, pending, opened, previous_cancel_state);
+            if (*error) {
+                break;
             }
+            unlock_directory();
+            close_native(opened);
+            opened = -1;
+            lock_directory();
             continue;
         }
         if (!e) {
@@ -441,11 +456,6 @@ static mapped_file_status owner_begin(const char *path, bool write,
             if (create) dispose_locked(e);
             break;
         }
-#if !defined(_WIN32) && !defined(__ANDROID__)
-        // An upgrade opens and replaces a handle while this writer owns the entry.
-        if (write)
-            pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous_cancel_state);
-#endif
         e->writer = create || write;
         if (!write) ++e->readers;
         e->used = ++sequence;
@@ -459,11 +469,13 @@ static mapped_file_status owner_begin(const char *path, bool write,
     if (*error || status != MAPPED_FILE_OK) {
         free(active.path);
         active.path = nullptr;
-        return *error ? MAPPED_FILE_IO_ERROR : status;
+        status = *error ? MAPPED_FILE_IO_ERROR : status;
+        goto restore_cancellation;
     }
 
     // 2. Prepare the mapping with the directory unlocked. The reservation
     // keeps the entry alive and gives a creator or writer exclusive access.
+    entry *e = active.file;
     if (write) status = lock_writer_and_refresh(e, error);
     if (status == MAPPED_FILE_OK && !e->bytes && (write || create)) {
         *error = map_native(e);
@@ -491,8 +503,9 @@ static mapped_file_status owner_begin(const char *path, bool write,
         free(active.path);
         memset(&active, 0, sizeof active);
     }
+restore_cancellation:
 #if !defined(_WIN32) && !defined(__ANDROID__)
-    if (previous_cancel_state != -1) restore_scope_cancellation(previous_cancel_state);
+    restore_scope_cancellation(previous_cancel_state);
 #endif
     if (status != MAPPED_FILE_OK) return status;
     if (!reserve_checkpoint()) return owner_end(MAPPED_FILE_UNAVAILABLE, error);
@@ -1201,7 +1214,8 @@ static void release_queue(wait_queue *queue)
     if (queue && --queue->refs == 0) free(queue);
 }
 
-static uint32_t wait_file(wait_queue **slot, [[maybe_unused]] entry *pending, [[maybe_unused]] intptr_t opened)
+static uint32_t wait_file(wait_queue **slot, [[maybe_unused]] entry *pending,
+                          [[maybe_unused]] intptr_t opened, [[maybe_unused]] int cancel_state)
 {
     wait_queue *queue = *slot;
     if (!queue) {
@@ -1657,6 +1671,7 @@ typedef struct {
     wait_queue *queue;
     entry *pending;
     intptr_t opened;
+    int cancel_state;
 } admission_wait;
 
 static void cancel_admission(void *context)
@@ -1675,13 +1690,19 @@ static uint32_t wait_for_admission(admission_wait wait)
 {
     int error;
     pthread_cleanup_push(cancel_admission, &wait);
+#ifndef __ANDROID__
+    pthread_setcancelstate(wait.cancel_state, nullptr);
+#endif
     error = pthread_cond_wait(&wait.queue->condition, &pool_mutex);
+#ifndef __ANDROID__
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);
+#endif
     pthread_cleanup_pop(0);
     release_queue(wait.queue);
     return (uint32_t)error;
 }
 
-static uint32_t wait_file(wait_queue **slot, entry *pending, intptr_t opened)
+static uint32_t wait_file(wait_queue **slot, entry *pending, intptr_t opened, int cancel_state)
 {
     wait_queue *queue = *slot;
     if (!queue) {
@@ -1697,7 +1718,7 @@ static uint32_t wait_file(wait_queue **slot, entry *pending, intptr_t opened)
     }
     // The queue can outlive an evicted entry until the last waiter wakes.
     ++queue->refs;
-    return wait_for_admission((admission_wait){queue, pending, opened});
+    return wait_for_admission((admission_wait){queue, pending, opened, cancel_state});
 }
 
 static void wake_file(wait_queue *queue)

@@ -87,9 +87,11 @@ def check(mode, libs, directory):
     assert third.plugin_empty_write(name) == OK
     assert path.stat().st_mtime_ns == before
     if os.name == "nt":
-        third.plugin_unrelated.argtypes = [ctypes.c_char_p]
-        assert third.plugin_unrelated(name) == -1
-        assert third.plugin_read(name, empty) == OK
+        for unrelated in (third.plugin_unrelated, third.plugin_unrelated_across_frame):
+            unrelated.argtypes = [ctypes.c_char_p]
+            assert unrelated(name) == -1
+            assert third.plugin_read(name, empty) == OK
+            assert third.plugin_empty_write(name) == OK
         third.plugin_erase_all.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
         with path.open("rb") as external, mmap.mmap(external.fileno(), 0, access=mmap.ACCESS_READ):
             result = third.plugin_erase_all(name, 8192)

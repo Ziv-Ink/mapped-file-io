@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -737,6 +738,7 @@ static void check_backup(const char *path)
 
 #if !defined(_WIN32) && !defined(__ANDROID__)
 static bool cancel_on_upgrade;
+static thread_local bool cancel_on_dispose;
 
 void mapped_file_test_before_upgrade(void)
 {
@@ -744,6 +746,90 @@ void mapped_file_test_before_upgrade(void)
     cancel_on_upgrade = false;
     CHECK(pthread_cancel(pthread_self()) == 0);
     pthread_testcancel();
+}
+
+void mapped_file_test_before_dispose(void)
+{
+    if (cancel_on_dispose) {
+        cancel_on_dispose = false;
+        CHECK(pthread_cancel(pthread_self()) == 0);
+        pthread_testcancel();
+    }
+}
+
+static void check_one_byte(const char *path)
+{
+    mapped_file_status status;
+    MAPPED_FILE_READ(path, bytes, size, 0, status) {
+        CHECK(size == 1 && bytes[0] == 'A');
+    } ON_ERROR {
+        abort();
+    }
+    CHECK(status == MAPPED_FILE_OK);
+}
+
+static void *cancel_eviction_reader(void *path)
+{
+    cancel_on_dispose = true;
+    check_one_byte(path);
+    return nullptr;
+}
+
+static void check_eviction_cancellation(const char *prefix)
+{
+    char paths[33][96];
+    for (unsigned i = 0; i < 33; ++i) {
+        snprintf(paths[i], sizeof paths[i], "%s-%u", prefix, i);
+        FILE *file = open_test_file(paths[i], "wbx");
+        CHECK(fputc('A', file) == 'A' && fclose(file) == 0);
+        if (i < 32) {
+            check_one_byte(paths[i]);
+        }
+    }
+
+    pthread_t reader;
+    void *result;
+    CHECK(pthread_create(&reader, nullptr, cancel_eviction_reader, paths[32]) == 0);
+    CHECK(pthread_join(reader, &result) == 0 && result == PTHREAD_CANCELED);
+
+    check_one_byte(paths[0]);
+    check_one_byte(paths[32]);
+    mapped_file_status status;
+    MAPPED_FILE_WRITE(paths[32], status) {
+        CHECK(mapped_file_overwrite(0, "B", 1) == MAPPED_FILE_OK);
+    } END_WRITE;
+    CHECK(status == MAPPED_FILE_OK);
+    for (unsigned i = 0; i < 33; ++i) {
+        CHECK(remove(paths[i]) == 0);
+    }
+}
+
+static int check_cached_permissions(const char *path)
+{
+    if (geteuid() == 0) {
+        return 77;
+    }
+    FILE *file = open_test_file(path, "wbx");
+    CHECK(fputc('A', file) == 'A' && fclose(file) == 0);
+
+    mapped_file_status status;
+    MAPPED_FILE_WRITE(path, status) {
+        CHECK(mapped_file_overwrite(0, "A", 1) == MAPPED_FILE_OK);
+    } END_WRITE;
+    CHECK(status == MAPPED_FILE_OK);
+
+    CHECK(chmod(path, S_IRUSR) == 0);
+    check_one_byte(path);
+    MAPPED_FILE_WRITE(path, status) { abort(); } END_WRITE;
+    CHECK(status == MAPPED_FILE_IO_ERROR && errno == EACCES);
+
+    CHECK(chmod(path, 0) == 0);
+    MAPPED_FILE_READ(path, data, size, 0, status) { abort(); } ON_ERROR {}
+    CHECK(status == MAPPED_FILE_IO_ERROR && errno == EACCES);
+    CHECK(chmod(path, S_IRUSR | S_IWUSR) == 0);
+    check_one_byte(path);
+    CHECK(remove(path) == 0);
+    return 0;
 }
 
 static void *upgrade_writer(void *path)
@@ -807,6 +893,13 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--cancel-upgrade")) {
         check_upgrade_cancellation(path);
         return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--cancel-eviction")) {
+        check_eviction_cancellation(path);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--cached-permissions")) {
+        return check_cached_permissions(path);
     }
 #endif
     if (argc == 2 && !strcmp(argv[1], "--batch-work")) {

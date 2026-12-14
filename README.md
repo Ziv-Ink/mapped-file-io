@@ -15,13 +15,15 @@ over new readers. Scopes cannot nest on the same thread.
 mapped_file_status first_byte(const char *path, uint8_t *out)
 {
     mapped_file_status status;
-    uint8_t value;
+    volatile uint8_t value;
     MAPPED_FILE_READ(path, bytes, size, 1, status) {
         value = size ? bytes[0] : 0;
     } ON_ERROR {
         value = 0;
     }
-    if (status == MAPPED_FILE_OK) *out = value;
+    if (status == MAPPED_FILE_OK) {
+        *out = value;
+    }
     return status;
 }
 
@@ -42,6 +44,9 @@ A write scope acquires an exclusive whole-file OS lock and holds it through
 flush and final validation. Linux and Android use open-file-description locks,
 macOS uses `flock`, and Windows uses `LockFileEx`. POSIX locks are advisory.
 Read scopes coordinate within the process.
+Each scope attempt opens the path with the requested access before reusing a
+mapping. If a cached path now points to a different file, the attempt reports
+`MAPPED_FILE_CHANGED` before entering the scope body.
 
 Queue overwrites, inserts, and erases using offsets in the original file.
 The scope copies payloads when queued. Inserts at one offset keep their call
@@ -77,7 +82,8 @@ verifies the copy before entering the body. An existing destination causes
 entry to fail. POSIX also requires a successful `fsync` on the directory in
 which the backup was created, after flushing the copy and before entering
 the writer body. A directory-sync failure leaves the original untouched.
-An interruption during copying may leave an incomplete backup.
+A failed or interrupted copy may leave an incomplete backup. Inspect it and
+remove it or choose a different backup path before retrying.
 
 Use `mapped_file_atomic_overwrite` outside a scope for a patch that fits in
 one naturally aligned 4- or 8-byte word. `MAPPED_FILE_WRITE_UNCONFIRMED`
@@ -126,7 +132,8 @@ the library. CTest configures this for POSIX. Use `ASAN_OPTIONS=handle_sigbus=0`
 when running an Android ASan binary directly.
 
 On Windows, use an x64 Visual Studio developer shell with clang-cl. Both
-`address` and `undefined` exercise the full suite, including the optional VHD test.
+`address` and `undefined` run the standard suite in CI. The VHD tests require
+`-DMAPPED_FILE_IO_TEST_VHD=ON` and an elevated shell.
 The Linux GCC and Clang ThreadSanitizer jobs include `in_edit_faults`, which
 truncates a mapped file during an edit and checks recovery before and after
 the atomic store marker. To reproduce a sanitizer finding

@@ -47,7 +47,8 @@ typedef enum {
 // There is no write retry. POSIX file locks coordinate cooperating processes.
 //
 // Validation and scope exit
-// A cached read can see the old mapping after path replacement. Exit checks
+// Each attempt opens the path with the requested access before using a mapping.
+// A path known to have been replaced reports CHANGED before the body. Exit checks
 // file identity and size. Reads also check modification time. Modified writes
 // flush before validation and release. Publish tentative results only after
 // successful exit. Use braces around an enclosing conditional.
@@ -168,9 +169,10 @@ int mapped_file_detail_filter(const void *);
 #define MAPPED_FILE_DETAIL_TRANSFER __leave
 #define MAPPED_FILE_DETAIL_TRY __try { __try {
 #define MAPPED_FILE_DETAIL_END \
-    } __except (mapped_file_detail_filter(GetExceptionInformation())) { \
-        mfio_lease.scope->status = MAPPED_FILE_FAULT; \
-    } } __finally { mapped_file_detail_end(&mfio_lease, &mfio_request); }
+    } __finally { \
+        if (AbnormalTermination()) { mfio_lease.scope->status = MAPPED_FILE_FAULT; } \
+        mapped_file_detail_end(&mfio_lease, &mfio_request); \
+    } } __except (mapped_file_detail_filter(GetExceptionInformation())) {}
 #else
 #include <setjmp.h>
 // SIGBUS must be unblocked. Installation requires the default disposition
