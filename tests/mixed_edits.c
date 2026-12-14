@@ -52,23 +52,6 @@ static void check_bytes(const char *path, const uint8_t *expected, size_t length
     CHECK(fgetc(file) == EOF && !ferror(file) && fclose(file) == 0);
 }
 
-static size_t apply_edit(uint8_t *expected, size_t length, enum edit_kind kind,
-                         size_t at, const uint8_t *payload, size_t count)
-{
-    // Build the expected result separately from the file and its mapping.
-    uint8_t next[capacity];
-    size_t removed = kind == insert ? 0 : count;
-    size_t added = kind == erase ? 0 : count;
-    size_t tail = length - at - removed;
-    size_t result = at + added + tail;
-    CHECK(result <= sizeof next);
-    memcpy(next, expected, at);
-    memcpy(next + at, payload, added);
-    memcpy(next + at + added, expected + at + removed, tail);
-    memcpy(expected, next, result);
-    return result;
-}
-
 int main(void)
 {
 #ifdef __ANDROID__
@@ -90,36 +73,51 @@ int main(void)
         uint8_t initial[max_initial], expected[capacity];
         random_bytes(initial, initial_length);
         memcpy(expected, initial, initial_length);
-        size_t length = initial_length;
+        uint8_t surviving[max_initial];
+        memcpy(surviving, initial, initial_length);
+        bool removed[max_initial] = {};
+        struct { size_t at, count; uint8_t bytes[max_edit]; } inserted[edits_per_trial];
+        size_t inserts = 0;
         FILE *file = fopen(original, "wbx");
         CHECK(file && fwrite(initial, 1, initial_length, file) == initial_length && fclose(file) == 0);
 
         mapped_file_status status = MAPPED_FILE_OK;
-        MAPPED_FILE_WRITE(original, file_bytes, file_size, 0, status, with_backup ? backup : nullptr) {
+        MAPPED_FILE_WRITE(original, status, with_backup ? backup : nullptr) {
             for (step = 0; step < edits_per_trial; ++step) {
                 enum edit_kind kind = (enum edit_kind)(next_random() % 3);
-                size_t at = next_random() % (length + 1);
+                size_t at = next_random() % (initial_length + 1);
                 size_t count = next_random() % (max_edit + 1);
-                if (kind != insert && count > length - at) count = length - at;
+                if (kind != insert && count > initial_length - at) count = initial_length - at;
                 uint8_t payload[max_edit];
                 random_bytes(payload, count);
                 switch (kind) {
                 case overwrite:
+                    memcpy(surviving + at, payload, count);
                     CHECK(mapped_file_overwrite(at, payload, count) == MAPPED_FILE_OK);
                     break;
                 case insert:
+                    inserted[inserts].at = at;
+                    inserted[inserts].count = count;
+                    memcpy(inserted[inserts++].bytes, payload, count);
                     CHECK(mapped_file_insert(at, payload, count) == MAPPED_FILE_OK);
                     break;
                 case erase:
+                    for (size_t j = 0; j < count; ++j) removed[at + j] = true;
                     CHECK(mapped_file_erase(at, count) == MAPPED_FILE_OK);
                     break;
                 }
-                length = apply_edit(expected, length, kind, at, payload, count);
-                CHECK(file_size == length);
-                CHECK(length ? memcmp(file_bytes, expected, length) == 0 : file_bytes == nullptr);
             }
-        } ON_ERROR {}
+        }
         CHECK(status == MAPPED_FILE_OK);
+        size_t length = 0;
+        for (size_t at = 0; at <= initial_length; ++at) {
+            for (size_t i = 0; i < inserts; ++i) {
+                if (inserted[i].at != at) continue;
+                memcpy(expected + length, inserted[i].bytes, inserted[i].count);
+                length += inserted[i].count;
+            }
+            if (at < initial_length && !removed[at]) expected[length++] = surviving[at];
+        }
         check_bytes(original, expected, length);
         if (with_backup) {
             check_bytes(backup, initial, initial_length);
@@ -127,5 +125,5 @@ int main(void)
         }
         CHECK(remove(original) == 0);
     }
-    puts("PASS 256 generated sequences, 4096 sequential edits, 32 pre-edit backups");
+    puts("PASS 256 generated sequences, 4096 original-offset edits, 32 pre-edit backups");
 }

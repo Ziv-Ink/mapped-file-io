@@ -95,7 +95,7 @@ def check(mode, libs, directory):
         assert path.stat().st_size == 8192
     assert second.plugin_resize(name) == OK
     assert third.plugin_atomic(name) == OK
-    assert path.read_bytes()[:6] == b"ac1234"
+    assert path.read_bytes()[:6] == b"ab1234"
     for _ in range(2):
         assert third.plugin_fault(name) == FAULT
         if os.name != "nt":

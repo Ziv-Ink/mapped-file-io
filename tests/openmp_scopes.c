@@ -79,27 +79,14 @@ static void concurrent_reads(bool selective)
 
 static void write_after_truncate(const char *path, int fd, gate *g, int worker, bool dirty)
 {
-    volatile unsigned attempts = 0;
     const uint8_t value = (uint8_t)('A' + worker);
-    mapped_file_status status = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE(path, file_bytes, file_size, 1, status) {
-        if (++attempts == 1) {
-            if (worker != 1 || dirty)
-                CHECK(mapped_file_overwrite(0, &value, 1) == MAPPED_FILE_OK);
-            rendezvous(g);
-            if (worker == 1) {
-                CHECK(ftruncate(fd, (off_t)page) == 0);
-                if (dirty) (void)mapped_file_overwrite(page, &value, 1);
-                else (void)mapped_file_insert(0, file_bytes + page, 1);
-                abort();
-            }
-        } else {
-            CHECK(worker == 1 && !dirty && attempts == 2);
-            CHECK(mapped_file_overwrite(0, &value, 1) == MAPPED_FILE_OK);
-        }
-    } ON_ERROR {}
-    if (worker == 1 && dirty) CHECK(status == MAPPED_FILE_PARTIAL_WRITE && attempts == 1);
-    else CHECK(status == MAPPED_FILE_OK && attempts == (worker == 1 ? 2u : 1u));
+    mapped_file_status status;
+    MAPPED_FILE_WRITE(path, status) {
+        if (dirty || worker != 1) CHECK(mapped_file_overwrite(0, &value, 1) == MAPPED_FILE_OK);
+        rendezvous(g);
+        if (worker == 1) CHECK(ftruncate(fd, (off_t)page) == 0);
+    }
+    CHECK(status == (worker == 1 ? MAPPED_FILE_CHANGED : MAPPED_FILE_OK));
 }
 
 static void concurrent_writes(bool dirty)
@@ -120,11 +107,11 @@ static void concurrent_writes(bool dirty)
         struct stat st;
         uint8_t byte;
         CHECK(fstat(fds[i], &st) == 0 && st.st_size == (off_t)(i == 1 ? page : 2 * page));
-        CHECK(pread(fds[i], &byte, 1, 0) == 1 && byte == 'A' + i);
+        CHECK(pread(fds[i], &byte, 1, 0) == 1 && byte == (i == 1 ? 'H' : 'A' + i));
         CHECK(close(fds[i]) == 0 && unlink(paths[i]) == 0);
     }
-    puts(dirty ? "PASS dirty writer fault suppressed replay and other writers completed"
-               : "PASS clean writer fault retried and other writers completed");
+    puts(dirty ? "PASS queued writer detected truncation and other writers completed"
+               : "PASS empty writer detected truncation and other writers completed");
 }
 
 static void outer_scope_worker_fault(void)
@@ -161,13 +148,13 @@ static void outer_scope_write(void)
     int fd = fixture("outer-write");
     mapped_file_status worker_status[workers];
     mapped_file_status status = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE("outer-write", file_bytes, file_size, 0, status) {
+    MAPPED_FILE_WRITE("outer-write", status) {
 #pragma omp parallel for num_threads(workers) schedule(static, 1)
         for (int i = 0; i < workers; ++i) {
             CHECK(omp_get_num_threads() == workers && omp_get_thread_num() == i);
             worker_status[i] = mapped_file_overwrite((size_t)i, "A", 1);
         }
-    } ON_ERROR {}
+    }
     CHECK(status == MAPPED_FILE_OK && worker_status[0] == MAPPED_FILE_OK);
     for (int i = 1; i < workers; ++i) CHECK(worker_status[i] == MAPPED_FILE_UNAVAILABLE);
     uint8_t bytes[workers];

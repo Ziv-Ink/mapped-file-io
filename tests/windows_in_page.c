@@ -59,9 +59,9 @@ static int exercise(HANDLE disk, const wchar_t *wide_path, const char *path)
         read_status != MAPPED_FILE_OK || byte != 'A') return 1;
 
     mapped_file_status write_status = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, write_status) {
+    MAPPED_FILE_WRITE(path, write_status) {
         mapped_file_overwrite(offset, "B", 1);
-    } ON_ERROR {}
+    }
     byte = -1;
     mapped_file_status verify_status = MAPPED_FILE_OK;
     MAPPED_FILE_READ(path, data, size, 0, verify_status) {

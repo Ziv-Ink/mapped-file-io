@@ -9,6 +9,10 @@
 #endif
 
 #include "mapped_file_io.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #if !defined(_WIN32) && !defined(__ANDROID__)
 #include <pthread.h>
 #endif
@@ -17,7 +21,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef mapped_file_detail_metadata metadata;
+typedef struct {
+    uint64_t id[3];
+    size_t size;
+    int64_t seconds;
+    uint32_t fraction;
+} metadata;
 
 typedef struct binding {
     struct binding *next;
@@ -48,12 +57,27 @@ enum { flush_range_capacity = 4 };
 static entry *directory;
 static uint64_t sequence;
 static _Atomic size_t page_size;
+enum edit_kind { overwrite, insert, erase, atomic_patch };
+typedef struct {
+    enum edit_kind kind;
+    size_t at, count, order;
+    uint8_t *payload;
+} queued_edit;
+typedef struct {
+    size_t source, dest, count;
+    const uint8_t *payload;
+} write_piece;
+typedef struct {
+    write_piece *pieces;
+    size_t count, size;
+} write_plan;
 static thread_local struct {
     entry *file;
     char *path;
-    void *payload;
-    const uint8_t **bound_bytes;
-    size_t *bound_size;
+    queued_edit *edits;
+    size_t count, capacity;
+    write_plan plan;
+    bool file_locked;
     uint64_t generation;
     uint32_t edit_error;
     entry *backup;
@@ -68,6 +92,7 @@ static thread_local struct {
 enum access_mode { attributes, readable, writable };
 static uint32_t path_key(const char *, char **);
 static uint32_t open_native(const char *, enum access_mode, intptr_t *, metadata *);
+static uint32_t set_writer_lock(intptr_t file, bool acquire);
 static uint32_t inspect_path(const char *, metadata *);
 static void close_native(intptr_t);
 static uint32_t map_native(entry *);
@@ -91,7 +116,7 @@ static void wake_file(wait_queue *queue);
 static void release_queue(wait_queue *queue);
 static void disarm_native(void);
 
-#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+#ifdef MAPPED_FILE_TEST_HOOKS
 // Only the fault-injection test executable supplies these hooks.
 extern uint32_t mapped_file_test_flush_error(void);
 extern void mapped_file_test_after_flush(void);
@@ -235,7 +260,7 @@ static mapped_file_status validate(entry *e, const metadata *now, bool time, boo
 }
 
 // Creation and identity reservation share the admission lock.
-static bool reserve_backup_locked(const metadata *info, bool copying, uint32_t *error)
+static bool reserve_backup_locked(const metadata *info, uint32_t *error)
 {
     entry *e = identity_entry(info);
     if (!e) {
@@ -245,7 +270,7 @@ static bool reserve_backup_locked(const metadata *info, bool copying, uint32_t *
     bool available = e && !e->backup_reserved && !e->writer;
     if (available) {
         e->backup_reserved = true;
-        e->backup_copying = copying;
+        e->backup_copying = true;
         active.backup = e;
     }
     return available;
@@ -358,7 +383,7 @@ static mapped_file_status owner_begin(const char *path, bool write,
         }
 #if !defined(_WIN32) && !defined(__ANDROID__)
         // An upgrade opens and replaces a handle while this writer owns the entry.
-        if (write && !e->writable)
+        if (write)
             pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous_cancel_state);
 #endif
         e->writer = create || write;
@@ -381,33 +406,43 @@ static mapped_file_status owner_begin(const char *path, bool write,
     // keeps the entry alive and gives a creator or writer exclusive access.
     bool stale = false;
     if (write && !e->writable) {
-#if defined(MAPPED_FILE_TEST_FLUSH_ERROR) && !defined(_WIN32) && !defined(__ANDROID__)
+#if defined(MAPPED_FILE_TEST_HOOKS) && !defined(_WIN32) && !defined(__ANDROID__)
         mapped_file_test_before_upgrade();
 #endif
         intptr_t upgrade;
         *error = open_native(active.path, writable, &upgrade, &info);
         if (!*error) {
-            status = validate(e, &info, true, &stale);
-            if (status == MAPPED_FILE_OK) {
-                *error = unmap_native(e);
-                if (!*error) {
-                    close_native(e->file);
-                    e->file = upgrade;
-                    e->writable = true;
-                    upgrade = -1;
-                    *error = map_native(e);
-                }
-                stale = *error != 0;
+            if (!same_identity(&info, &e->baseline)) status = MAPPED_FILE_CHANGED;
+            else if (!(*error = unmap_native(e))) {
+                close_native(e->file);
+                e->file = upgrade;
+                e->writable = true;
+                upgrade = -1;
             }
             if (upgrade != -1) close_native(upgrade);
         }
-    } else if (write) {
-        *error = inspect_path(active.path, &info);
-        if (!*error) status = validate(e, &info, true, &stale);
     }
-    if (create && !*error && status == MAPPED_FILE_OK) {
+    if (write && !*error && status == MAPPED_FILE_OK) {
+        *error = set_writer_lock(e->file, true);
+        active.file_locked = !*error;
+        if (!*error) *error = inspect_path(active.path, &info);
+        if (!*error) {
+            if (!same_identity(&info, &e->baseline)) status = MAPPED_FILE_CHANGED;
+            else {
+                if (info.size != e->baseline.size) *error = unmap_native(e);
+                if (!*error) {
+                    e->baseline.size = info.size;
+                    e->baseline.seconds = info.seconds;
+                    e->baseline.fraction = info.fraction;
+                }
+            }
+        }
+    }
+    if (!e->bytes && !*error && status == MAPPED_FILE_OK && (write || create))
         *error = map_native(e);
-        stale = *error != 0;
+    if (*error || status != MAPPED_FILE_OK) {
+        stale = true;
+        if (active.file_locked) set_writer_lock(e->file, false);
     }
 
     // 3. Relock the directory to publish the mapping or undo the reservation.
@@ -486,14 +521,14 @@ static uint32_t flush_file(const entry *e, const flush_range *ranges, size_t cou
 {
     for (size_t i = 0; i < count; ++i) {
         size_t begin = ranges[i].begin, length = ranges[i].end - begin;
-#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+#ifdef MAPPED_FILE_TEST_HOOKS
         uint32_t injected = mapped_file_test_view_flush(begin, length);
         if (injected) return injected;
 #endif
         uint32_t error = flush_view_native(e->bytes + begin, length);
         if (error) return error;
     }
-#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+#ifdef MAPPED_FILE_TEST_HOOKS
     uint32_t injected = mapped_file_test_descriptor_sync();
     if (injected) return injected;
 #endif
@@ -506,23 +541,25 @@ static uint32_t flush_full(const entry *e)
     return flush_file(e, &range, e->bytes ? 1 : 0);
 }
 
-static mapped_file_status finish_attempt(mapped_file_status status, mapped_file_status requested,
-                                         bool *retry, uint32_t *error)
+static mapped_file_status owner_finish_attempt(mapped_file_status status, mapped_file_status requested,
+                                               bool *retry, uint32_t *error)
 {
     entry *e = active.file;
     disarm_native();
     metadata now = {};
-    bool stale = active.fault || active.edit_error || (*retry && !active.dirty && !active.failure);
-    bool forget = false;
+    bool stale = (active.write && status != MAPPED_FILE_OK) || active.fault || active.edit_error ||
+                 (*retry && !active.dirty && !active.failure);
+    bool forget = status == MAPPED_FILE_CHANGED;
+    if (active.edit_error) *error = active.edit_error;
     if (status == MAPPED_FILE_OK && !active.fault) {
         if (active.dirty) {
-#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+#ifdef MAPPED_FILE_TEST_HOOKS
             *error = mapped_file_test_flush_error();
             if (!*error)
 #endif
                 *error = active.full_flush ? flush_full(e)
                                            : flush_file(e, active.ranges, active.range_count);
-#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+#ifdef MAPPED_FILE_TEST_HOOKS
             if (!*error) mapped_file_test_after_flush();
 #endif
         }
@@ -533,6 +570,14 @@ static mapped_file_status finish_attempt(mapped_file_status status, mapped_file_
             forget = *error || status == MAPPED_FILE_CHANGED;
         }
         if (*error) status = MAPPED_FILE_IO_ERROR;
+    }
+    if (active.file_locked) {
+        uint32_t unlock_error = set_writer_lock(e->file, false);
+        if (unlock_error) {
+            stale = true; // Closing the retired handle releases any remaining lock.
+            if (!*error) *error = unlock_error;
+            if (status == MAPPED_FILE_OK) status = MAPPED_FILE_IO_ERROR;
+        }
     }
     lock_directory();
     release_backup_locked();
@@ -564,7 +609,9 @@ static mapped_file_status finish_attempt(mapped_file_status status, mapped_file_
         status = MAPPED_FILE_WRITE_UNCONFIRMED;
     else if (active.dirty && status != MAPPED_FILE_OK && !active.atomic_operation)
         status = MAPPED_FILE_PARTIAL_WRITE;
-    free(active.payload);
+    for (size_t i = 0; i < active.count; ++i) free(active.edits[i].payload);
+    free(active.edits);
+    free(active.plan.pieces);
     free(active.path);
     memset(&active, 0, sizeof active);
     return status;
@@ -573,7 +620,7 @@ static mapped_file_status finish_attempt(mapped_file_status status, mapped_file_
 static mapped_file_status owner_end(mapped_file_status status, uint32_t *error)
 {
     bool retry = false;
-    return finish_attempt(status, MAPPED_FILE_OK, &retry, error);
+    return owner_finish_attempt(status, MAPPED_FILE_OK, &retry, error);
 }
 
 // A mapped load can fault while preparing the word. Keep the marker between
@@ -583,25 +630,16 @@ static inline void mark_atomic_store(void)
     atomic_signal_fence(memory_order_seq_cst);
     active.atomic_store_attempted = true;
     atomic_signal_fence(memory_order_seq_cst);
-#if defined(MAPPED_FILE_TEST_FLUSH_ERROR) && !defined(_WIN32)
+#if defined(MAPPED_FILE_TEST_HOOKS) && !defined(_WIN32)
     mapped_file_test_edit_access(true);
 #endif
 }
 
-enum edit_kind { overwrite, insert, erase, atomic_patch };
-
-static void bind_write(const uint8_t **bytes, size_t *size)
+static mapped_file_status queue_memory_error(void)
 {
-    active.bound_bytes = bytes;
-    active.bound_size = size;
-}
-
-static void update_write_bindings(const entry *e)
-{
-    if (active.bound_bytes) {
-        *active.bound_bytes = e ? e->bytes : nullptr;
-        *active.bound_size = e ? e->baseline.size : 0;
-    }
+    active.edit_error = memory_error();
+    restore_error(active.edit_error);
+    return active.failure = MAPPED_FILE_IO_ERROR;
 }
 
 static mapped_file_status owner_edit(enum edit_kind kind, uint64_t offset,
@@ -612,117 +650,221 @@ static mapped_file_status owner_edit(enum edit_kind kind, uint64_t offset,
         if (active.edit_error) restore_error(active.edit_error);
         return active.failure;
     }
-    entry *e = active.file;
-    size_t size = e->baseline.size;
-    if (offset > size || (kind != insert && count > size - offset) ||
-        (kind != erase && count && !source) ||
-        (kind == insert && count > (size_t)PTRDIFF_MAX - size))
+    size_t size = active.file->baseline.size;
+    if (offset > size || count > PTRDIFF_MAX || (kind != insert && count > size - offset) ||
+        (kind != erase && count && !source))
         return active.failure = MAPPED_FILE_INVALID_ARGUMENT;
     if (!count) return MAPPED_FILE_OK;
-    size_t at = (size_t)offset;
-    if (kind == atomic_patch) {
+    if (active.count == active.capacity) {
+        size_t capacity = active.capacity ? active.capacity * 2 : 4;
+        if (active.capacity > SIZE_MAX / 2 || capacity > SIZE_MAX / sizeof(queued_edit)) return queue_memory_error();
+        queued_edit *edits = realloc(active.edits, capacity * sizeof *edits);
+        if (!edits) return queue_memory_error();
+        active.edits = edits;
+        active.capacity = capacity;
+    }
+    uint8_t *payload = nullptr;
+    if (kind != erase) {
+        payload = malloc(count);
+        if (!payload) return queue_memory_error();
+        memcpy(payload, source, count);
+    }
+    active.edits[active.count] = (queued_edit){kind, (size_t)offset, count, active.count, payload};
+    ++active.count;
+    return MAPPED_FILE_OK;
+}
+
+static int compare_edit(const void *left, const void *right)
+{
+    const queued_edit *a = left, *b = right;
+    if (a->at != b->at) return a->at < b->at ? -1 : 1;
+    return (a->order > b->order) - (a->order < b->order);
+}
+
+// Active overwrites are ordered by enqueue order. The newest covering write
+// supplies the bytes until its end or the next edit boundary.
+static void push_overwrite(queued_edit **heap, size_t count, queued_edit *edit)
+{
+    size_t i = count;
+    while (i && heap[(i - 1) / 2]->order < edit->order) {
+        heap[i] = heap[(i - 1) / 2];
+        i = (i - 1) / 2;
+    }
+    heap[i] = edit;
+}
+
+static void pop_overwrite(queued_edit **heap, size_t remaining)
+{
+    queued_edit *last = heap[remaining];
+    size_t i = 0;
+    while (i < remaining / 2) {
+        size_t child = 2 * i + 1;
+        if (child + 1 < remaining && heap[child + 1]->order > heap[child]->order) ++child;
+        if (last->order >= heap[child]->order) break;
+        heap[i] = heap[child];
+        i = child;
+    }
+    heap[i] = last;
+}
+
+static bool append_piece(write_plan *plan, size_t source, const uint8_t *payload, size_t count)
+{
+    if (count > (size_t)PTRDIFF_MAX - plan->size) return false;
+    if (payload || source != plan->size)
+        plan->pieces[plan->count++] = (write_piece){source, plan->size, count, payload};
+    plan->size += count;
+    return true;
+}
+
+static mapped_file_status plan_edits(write_plan *plan, size_t original)
+{
+    size_t count = active.count;
+    // At most two boundaries per edit, plus one payload piece per insertion.
+    if (count > (SIZE_MAX / sizeof(write_piece) - 1) / 3) return queue_memory_error();
+    plan->pieces = calloc(3 * count + 1, sizeof *plan->pieces);
+    queued_edit **heap = malloc(count * sizeof *heap);
+    if (!plan->pieces || !heap) { free(heap); return queue_memory_error(); }
+    qsort(active.edits, count, sizeof *active.edits, compare_edit);
+    size_t at = 0, next = 0, erased_until = 0, used = 0;
+    bool fits = true;
+    for (;;) {
+        while (next < count && active.edits[next].at == at) {
+            queued_edit *edit = &active.edits[next++];
+            switch (edit->kind) {
+            case insert: fits = append_piece(plan, 0, edit->payload, edit->count); break;
+            case erase:
+                if (at + edit->count > erased_until) erased_until = at + edit->count;
+                break;
+            case overwrite: push_overwrite(heap, used++, edit); break;
+            default: abort(); // Atomic patches bypass the planner.
+            }
+            if (!fits) break;
+        }
+        if (!fits || at == original) break;
+        while (used && heap[0]->at + heap[0]->count <= at) pop_overwrite(heap, --used);
+        size_t end = next < count ? active.edits[next].at : original;
+        if (at < erased_until) {
+            if (end > erased_until) end = erased_until;
+        } else {
+            const uint8_t *payload = nullptr;
+            if (used) {
+                const queued_edit *edit = heap[0];
+                if (end > edit->at + edit->count) end = edit->at + edit->count;
+                payload = edit->payload + (at - edit->at);
+            }
+            fits = append_piece(plan, at, payload, end - at);
+            if (!fits) break;
+        }
+        at = end;
+    }
+    free(heap);
+    return fits ? MAPPED_FILE_OK : MAPPED_FILE_INVALID_ARGUMENT;
+}
+
+static uint32_t resize_batch(entry *e, size_t size)
+{
+    publish_range(nullptr);
+    uint32_t error = unmap_native(e);
+#ifdef MAPPED_FILE_TEST_HOOKS
+    if (!error) error = mapped_file_test_resize_error();
+#endif
+    if (!error) error = resize_native(e, size);
+    if (error) return error;
+    active.dirty = active.full_flush = true;
+    e->baseline.size = size;
+#ifdef MAPPED_FILE_TEST_HOOKS
+    error = mapped_file_test_remap_error();
+    if (error) return error;
+#endif
+    error = map_native(e);
+    if (!error) publish_range(e);
+    return error;
+}
+
+static void move_piece(entry *e, const write_piece *piece)
+{
+    record_flush_range(piece->dest, piece->count, e->baseline.size);
+#if defined(MAPPED_FILE_TEST_HOOKS) && !defined(_WIN32)
+    mapped_file_test_edit_access(false);
+#endif
+    memmove(e->bytes + piece->dest, e->bytes + piece->source, piece->count);
+}
+
+static mapped_file_status apply_edits(void)
+{
+    if (active.failure || !active.count) return active.failure;
+    entry *e = active.file;
+    metadata now;
+    active.edit_error = inspect_path(active.path, &now);
+    if (active.edit_error) return MAPPED_FILE_IO_ERROR;
+    bool stale = false;
+    mapped_file_status status = validate(e, &now, true, &stale);
+    if (status != MAPPED_FILE_OK) return status;
+
+    queued_edit *first = active.edits;
+    if (first->kind == atomic_patch) {
         active.atomic_operation = true;
         bool fits = false;
         for (unsigned width = 4; width <= 8; width *= 2) {
-            size_t start = at - at % width;
-            if (width > size - start || count > width - at % width) continue;
+            size_t start = first->at - first->at % width;
+            if (width > e->baseline.size - start || first->count > width - first->at % width) continue;
             fits = true;
             if (!atomic_supported(width)) continue;
-            record_flush_range(start, width, size);
-            atomic_native(e, at, width, source, count);
+            record_flush_range(start, width, e->baseline.size);
+            atomic_native(e, first->at, width, first->payload, first->count);
             return MAPPED_FILE_OK;
         }
-        return active.failure = fits ? MAPPED_FILE_UNSUPPORTED : MAPPED_FILE_INVALID_ARGUMENT;
+        return fits ? MAPPED_FILE_UNSUPPORTED : MAPPED_FILE_INVALID_ARGUMENT;
     }
-    if (kind == overwrite) {
-        record_flush_range(at, count, size);
-        memmove(e->bytes + at, source, count);
+    bool only_overwrites = true;
+    for (size_t i = 0; i < active.count; ++i)
+        if (active.edits[i].kind != overwrite) { only_overwrites = false; break; }
+    if (only_overwrites) {
+        for (size_t i = 0; i < active.count; ++i) {
+            const queued_edit *edit = &active.edits[i];
+            record_flush_range(edit->at, edit->count, e->baseline.size);
+            memcpy(e->bytes + edit->at, edit->payload, edit->count);
+        }
         return MAPPED_FILE_OK;
     }
-    active.full_flush = true;
-    size_t next_size;
-    if (kind == insert) {
-        active.payload = malloc(count);
-        if (!active.payload) { active.edit_error = memory_error(); goto failed; }
-        memcpy(active.payload, source, count);
-        next_size = size + count;
-    } else {
-        if (size - at > count) {
-            active.dirty = true;
-#if defined(MAPPED_FILE_TEST_FLUSH_ERROR) && !defined(_WIN32)
-            mapped_file_test_edit_access(false);
-#endif
-            memmove(e->bytes + at, e->bytes + at + count, size - at - count);
+    write_plan *plan = &active.plan;
+    size_t original = e->baseline.size;
+    status = plan_edits(plan, original);
+    if (status != MAPPED_FILE_OK) return status;
+    if (plan->size > original) {
+        active.edit_error = resize_batch(e, plan->size);
+        if (active.edit_error) return MAPPED_FILE_IO_ERROR;
+    }
+
+    // Original ranges retain their relative order. Move left from the front
+    // and right from the back, so each source survives until its one move.
+    for (size_t i = 0; i < plan->count; ++i) {
+        const write_piece *p = &plan->pieces[i];
+        if (!p->payload && p->dest < p->source) move_piece(e, p);
+    }
+    for (size_t i = plan->count; i > 0; --i) {
+        const write_piece *p = &plan->pieces[i - 1];
+        if (!p->payload && p->dest > p->source) move_piece(e, p);
+    }
+    for (size_t i = 0; i < plan->count; ++i) {
+        const write_piece *p = &plan->pieces[i];
+        if (p->payload) {
+            record_flush_range(p->dest, p->count, e->baseline.size);
+            memcpy(e->bytes + p->dest, p->payload, p->count);
         }
-        next_size = size - count;
     }
-    update_write_bindings(nullptr);
-    publish_range(nullptr);
-    active.edit_error = unmap_native(e);
-#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
-    if (!active.edit_error) active.edit_error = mapped_file_test_resize_error();
-#endif
-    if (!active.edit_error) active.edit_error = resize_native(e, next_size);
-    if (!active.edit_error) {
-        active.dirty = true;
-        e->baseline.size = next_size;
-#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
-        active.edit_error = mapped_file_test_remap_error();
-        if (!active.edit_error)
-#endif
-            active.edit_error = map_native(e);
-    }
-    if (active.edit_error) goto failed;
-    publish_range(e);
-    update_write_bindings(e);
-    if (kind == insert) {
-        memmove(e->bytes + at + count, e->bytes + at, size - at);
-        memcpy(e->bytes + at, active.payload, count);
-        free(active.payload);
-        active.payload = nullptr;
-    }
-    return MAPPED_FILE_OK;
-failed:
-    restore_error(active.edit_error);
-    return active.failure = MAPPED_FILE_IO_ERROR;
+    if (plan->size < original) active.edit_error = resize_batch(e, plan->size);
+    return active.edit_error ? MAPPED_FILE_IO_ERROR : MAPPED_FILE_OK;
 }
 
-// Versioned private C ABI. A copy exposes only local forwarding functions;
-// allocation, admission, TLS and finalization all run inside the elected owner.
-typedef struct {
-    uint32_t version, size;
-    mapped_file_status (*begin)(const char *, bool, const uint8_t **, size_t *, uint32_t *);
-    mapped_file_status (*end)(mapped_file_status, uint32_t *);
-    mapped_file_status (*edit)(enum edit_kind, uint64_t, const void *, size_t);
-    bool (*arm)(void *);
-    mapped_file_status (*recover)(void);
-    int (*filter)(const void *);
-    bool (*nested)(void);
-    bool (*can_retry)(void);
-    mapped_file_status (*backup)(mapped_file_detail_backup *, uint32_t *);
-    void (*bind_write)(const uint8_t **, size_t *);
-    mapped_file_status (*finish)(mapped_file_status, mapped_file_status, bool *, uint32_t *);
-} mapped_dispatcher;
-static const mapped_dispatcher *get_dispatcher(void);
-static bool owner_can_retry(void) { return active.fault && !active.dirty && !active.failure; }
-static bool owner_nested(void) { return active.file != nullptr; }
-static bool owner_arm(void *);
-static mapped_file_status owner_recover(void);
-static int owner_filter(const void *);
-#ifndef MAPPED_FILE_TEST_ABI_VERSION
-enum { dispatcher_version = 1 };
-#else
-enum { dispatcher_version = MAPPED_FILE_TEST_ABI_VERSION };
-#endif
 static bool same_snapshot(const metadata *before, const metadata *now)
 {
     return same_identity(before, now) && before->size == now->size && same_time(before, now);
 }
 
 static uint32_t create_snapshot(const char *, metadata *);
-static mapped_file_status prepare_backup(mapped_file_detail_backup *backup, uint32_t *error)
+static mapped_file_status prepare_backup(const char *name, uint32_t *error)
 {
-    const char *name = backup->path;
     if (!*name) return MAPPED_FILE_INVALID_ARGUMENT;
     const char *separator = strrchr(active.path, '/');
     bool absolute = *name == '/';
@@ -740,49 +882,33 @@ static mapped_file_status prepare_backup(mapped_file_detail_backup *backup, uint
     memcpy(destination, active.path, prefix);
     memcpy(destination + prefix, name, name_size);
     mapped_file_status status = MAPPED_FILE_OK;
-    const metadata *original = &active.file->baseline;
-    if (backup->complete) {
-        if (!same_snapshot(original, &backup->original)) status = MAPPED_FILE_CHANGED;
-        else {
-            lock_directory();
-            if (!reserve_backup_locked(&backup->copy, false, error))
-                status = *error ? MAPPED_FILE_IO_ERROR : MAPPED_FILE_UNAVAILABLE;
-            unlock_directory();
-        }
-    } else {
-        *error = create_snapshot(destination, &backup->copy);
-        backup->original = *original;
-    }
-    metadata now;
+    metadata copy, now;
+    *error = create_snapshot(destination, &copy);
+    if (!*error) *error = inspect_path(destination, &now);
+    if (!*error && (!same_identity(&now, &copy) || now.size != active.file->baseline.size))
+        status = MAPPED_FILE_CHANGED;
     if (!*error && status == MAPPED_FILE_OK) {
-        *error = inspect_path(destination, &now);
-        if (!*error && (!same_identity(&now, &backup->copy) || now.size != original->size ||
-            (backup->complete && !same_time(&now, &backup->copy)))) status = MAPPED_FILE_CHANGED;
-        if (!*error && status == MAPPED_FILE_OK) {
-            backup->copy = now;
-            *error = inspect_path(active.path, &now);
-            if (!*error && !same_snapshot(&now, original)) status = MAPPED_FILE_CHANGED;
-        }
+        *error = inspect_path(active.path, &now);
+        if (!*error && !same_snapshot(&now, &active.file->baseline)) status = MAPPED_FILE_CHANGED;
     }
     free(destination);
     if (*error) return MAPPED_FILE_IO_ERROR;
-    if (status == MAPPED_FILE_OK && !backup->complete) {
+    if (status == MAPPED_FILE_OK) {
         lock_directory();
         active.backup->backup_copying = false;
         wake_file(active.backup->waiters);
         unlock_directory();
     }
-    backup->complete = status == MAPPED_FILE_OK;
     return status;
 }
 #if !defined(_WIN32) && !defined(__ANDROID__)
 // The lease is still being constructed. Deliver pending cancellation after
 // the temporary snapshot handle, mapping and admission lock are released.
-static mapped_file_status backup_for_scope(mapped_file_detail_backup *backup, uint32_t *error)
+static mapped_file_status backup_for_scope(const char *name, uint32_t *error)
 {
     int previous;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous);
-    mapped_file_status status = prepare_backup(backup, error);
+    mapped_file_status status = prepare_backup(name, error);
     restore_scope_cancellation(previous);
     return status;
 }
@@ -790,15 +916,57 @@ static mapped_file_status backup_for_scope(mapped_file_detail_backup *backup, ui
 #define backup_for_scope prepare_backup
 #endif
 
+// Versioned private C ABI. A copy exposes only local forwarding functions;
+// allocation, admission, TLS and finalization all run inside the elected owner.
+typedef struct {
+    uint32_t version, size;
+    mapped_file_status (*begin)(const char *, bool, const uint8_t **, size_t *, uint32_t *);
+    mapped_file_status (*end)(mapped_file_status, uint32_t *);
+    mapped_file_status (*edit)(enum edit_kind, uint64_t, const void *, size_t);
+    bool (*arm)(void *);
+    mapped_file_status (*recover)(void);
+    int (*filter)(const void *);
+    bool (*nested)(void);
+    mapped_file_status (*backup)(const char *, uint32_t *);
+    mapped_file_status (*commit)(void);
+    mapped_file_status (*finish)(mapped_file_status, mapped_file_status, bool *, uint32_t *);
+} mapped_dispatcher;
+static const mapped_dispatcher *get_dispatcher(void);
+static bool owner_nested(void) { return active.file != nullptr; }
+static bool owner_arm(void *);
+static mapped_file_status owner_recover(void);
+static int owner_filter(const void *);
+static mapped_file_status guarded_commit(void)
+{
+#ifdef _WIN32
+    __try {
+        return apply_edits();
+    } __except (owner_filter(GetExceptionInformation())) {
+        return MAPPED_FILE_FAULT;
+    }
+#else
+    sigjmp_buf env;
+    if (sigsetjmp(env, 0)) return owner_recover();
+    owner_arm(&env);
+    mapped_file_status status = apply_edits();
+    disarm_native();
+    return status;
+#endif
+}
+#ifndef MAPPED_FILE_TEST_ABI_VERSION
+enum { dispatcher_version = 1 };
+#else
+enum { dispatcher_version = MAPPED_FILE_TEST_ABI_VERSION };
+#endif
+
 static const mapped_dispatcher local_dispatcher = {
     dispatcher_version, sizeof(mapped_dispatcher), owner_begin, owner_end, owner_edit,
-    owner_arm, owner_recover, owner_filter, owner_nested, owner_can_retry, backup_for_scope, bind_write, finish_attempt
+    owner_arm, owner_recover, owner_filter, owner_nested, backup_for_scope, guarded_commit, owner_finish_attempt
 };
 
 static const mapped_dispatcher *compatible(const mapped_dispatcher *d)
 {
-    return d && d->version == dispatcher_version && d->size >= offsetof(mapped_dispatcher, can_retry) && d->begin && d->end &&
-        d->edit && d->arm && d->recover && d->filter && d->nested ? d : nullptr;
+    return d && d->version == dispatcher_version && d->size == sizeof(*d) ? d : nullptr;
 }
 
 static bool carries_native_error(mapped_file_status status)
@@ -815,23 +983,12 @@ void mapped_file_detail_request_exit(volatile mapped_file_detail_request *reques
     request->retry = retry;
 }
 
-mapped_file_detail_lease mapped_file_detail_begin(mapped_file_detail_scope *scope, bool write)
+mapped_file_detail_lease mapped_file_detail_begin(mapped_file_detail_scope *scope)
 {
     const mapped_dispatcher *d = get_dispatcher();
     mapped_file_detail_lease lease = {.scope = scope};
-    mapped_file_detail_backup *backup = &scope->backup;
-    backup->path = scope->args.backup_path;
     uint32_t error = 0;
-    // A write needs live caller bindings before it can enter or create a backup.
-    if (d && (d->size < sizeof(*d) || !d->finish || (write && !d->bind_write))) d = nullptr;
-    scope->status = d ? d->begin(scope->args.path, write, &lease.bytes, &lease.length, &error) : MAPPED_FILE_UNAVAILABLE;
-    if (scope->status == MAPPED_FILE_OK && backup->path) {
-        scope->status = d->size >= offsetof(mapped_dispatcher, bind_write) && d->backup ? d->backup(backup, &error) : MAPPED_FILE_UNAVAILABLE;
-        if (scope->status != MAPPED_FILE_OK) {
-            uint32_t cleanup_error = 0;
-            d->end(scope->status, &cleanup_error);
-        }
-    }
+    scope->status = d ? d->begin(scope->args.path, false, &lease.bytes, &lease.length, &error) : MAPPED_FILE_UNAVAILABLE;
     if (scope->status == MAPPED_FILE_OK) lease.owner = d;
     else *scope->output = scope->status;
     scope->native_error = error;
@@ -839,11 +996,50 @@ mapped_file_detail_lease mapped_file_detail_begin(mapped_file_detail_scope *scop
     return lease;
 }
 
-void mapped_file_detail_bind_write(const mapped_file_detail_lease *lease,
-                                   const uint8_t **bytes, size_t *size)
+mapped_file_detail_writer mapped_file_detail_write_begin(const char *path, mapped_file_status *output,
+                                                         const char *backup_path)
+{
+    const mapped_dispatcher *d = get_dispatcher();
+    const uint8_t *bytes;
+    size_t length;
+    uint32_t error = 0;
+    *output = d ? d->begin(path, true, &bytes, &length, &error) : MAPPED_FILE_UNAVAILABLE;
+    if (*output == MAPPED_FILE_OK && backup_path) {
+        *output = d->backup(backup_path, &error);
+        if (*output != MAPPED_FILE_OK) {
+            uint32_t ignored = 0;
+            d->end(*output, &ignored);
+        }
+    }
+    if (error) restore_error(error);
+    return (mapped_file_detail_writer){*output == MAPPED_FILE_OK ? d : nullptr, output};
+}
+
+void mapped_file_detail_abandon(mapped_file_detail_writer *lease)
 {
     const mapped_dispatcher *d = lease->owner;
-    d->bind_write(bytes, size);
+    if (d) {
+        uint32_t ignored = 0;
+        *lease->output = d->end(MAPPED_FILE_UNAVAILABLE, &ignored);
+    }
+}
+
+void mapped_file_detail_commit(mapped_file_detail_writer *lease)
+{
+    const mapped_dispatcher *d = lease->owner;
+#if !defined(_WIN32) && !defined(__ANDROID__)
+    int previous;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous);
+#endif
+    mapped_file_status status = d->commit();
+    uint32_t error = 0;
+    status = d->end(status, &error);
+    *lease->output = status;
+    lease->owner = nullptr;
+#if !defined(_WIN32) && !defined(__ANDROID__)
+    pthread_setcancelstate(previous, nullptr);
+#endif
+    if (error || carries_native_error(status)) restore_error(error);
 }
 
 void mapped_file_detail_end(mapped_file_detail_lease *lease, const volatile mapped_file_detail_request *request)
@@ -928,16 +1124,22 @@ mapped_file_status mapped_file_atomic_overwrite(const char *path, uint64_t at,
     if (!n) return MAPPED_FILE_OK;
     if (!src || n > 8) return MAPPED_FILE_INVALID_ARGUMENT;
     mapped_file_status scope_status;
-    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, scope_status) {
+    MAPPED_FILE_WRITE(path, scope_status) {
         d->edit(atomic_patch, at, src, n);
-    } ON_ERROR {}
+    }
     return scope_status;
 }
 
 #if defined(_WIN32)
 // Windows: native files, SEH and process owner discovery.
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+static uint32_t set_writer_lock(intptr_t file, bool acquire)
+{
+    OVERLAPPED range = {};
+    BOOL ok = acquire ? LockFileEx((HANDLE)file, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &range)
+                      : UnlockFileEx((HANDLE)file, 0, MAXDWORD, MAXDWORD, &range);
+    return ok ? 0 : GetLastError();
+}
+
 #include <wchar.h>
 
 static SRWLOCK pool_mutex = SRWLOCK_INIT;
@@ -1137,7 +1339,7 @@ static uint32_t create_snapshot(const char *destination, metadata *captured)
     }
     free(name);
     if (!error) error = handle_metadata(file, captured);
-    if (!error && !reserve_backup_locked(captured, true, &error) && !error) error = ERROR_BUSY;
+    if (!error && !reserve_backup_locked(captured, &error) && !error) error = ERROR_BUSY;
     unlock_directory();
     if (file == INVALID_HANDLE_VALUE) return error;
     entry copy = {.file = (intptr_t)file, .writable = true, .baseline.size = active.file->baseline.size};
@@ -1151,7 +1353,7 @@ static uint32_t create_snapshot(const char *destination, metadata *captured)
         if (!ReadFile(source, copy.bytes + at, count, &received, nullptr)) error = GetLastError();
         else if (!received) error = ERROR_HANDLE_EOF;
         else at += received;
-#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+#ifdef MAPPED_FILE_TEST_HOOKS
         if (!error) error = mapped_file_test_backup_copy();
 #endif
     }
@@ -1359,6 +1561,24 @@ static const mapped_dispatcher *get_dispatcher(void)
 #include <sys/auxv.h>
 #endif
 
+#ifdef __APPLE__
+#include <sys/file.h>
+#endif
+
+static uint32_t set_writer_lock(intptr_t file, bool acquire)
+{
+    int rc;
+    do {
+#ifdef __APPLE__
+        rc = flock((int)file, acquire ? LOCK_EX : LOCK_UN);
+#else
+        struct flock range = {.l_type = acquire ? F_WRLCK : F_UNLCK, .l_whence = SEEK_SET};
+        rc = fcntl((int)file, acquire ? F_OFD_SETLKW : F_OFD_SETLK, &range);
+#endif
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0 ? 0 : (uint32_t)errno;
+}
+
 static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
 struct wait_queue {
     size_t refs;
@@ -1535,7 +1755,7 @@ static uint32_t create_snapshot(const char *destination, metadata *captured)
     } while (fd < 0 && errno == EINTR);
     struct stat st;
     error = fd >= 0 && fstat(fd, &st) == 0 ? from_stat(&st, captured) : (uint32_t)errno;
-    if (!error && !reserve_backup_locked(captured, true, &error) && !error) error = EBUSY;
+    if (!error && !reserve_backup_locked(captured, &error) && !error) error = EBUSY;
     unlock_directory();
     if (fd < 0) return error;
     entry copy = {.file = fd, .writable = true, .baseline.size = active.file->baseline.size};
@@ -1549,7 +1769,7 @@ static uint32_t create_snapshot(const char *destination, metadata *captured)
         ssize_t n = pread(source, copy.bytes + at, count, (off_t)at);
         if (n > 0) at += (size_t)n;
         else if (!n || errno != EINTR) error = n ? (uint32_t)errno : EIO;
-#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+#ifdef MAPPED_FILE_TEST_HOOKS
         if (!error) error = mapped_file_test_backup_copy();
 #endif
     }
@@ -1568,7 +1788,7 @@ static bool atomic_supported(unsigned width)
 static void atomic_native(entry *e, size_t at, unsigned width, const void *src, size_t n)
 {
     uint8_t *p = e->bytes + at - at % width;
-#ifdef MAPPED_FILE_TEST_FLUSH_ERROR
+#ifdef MAPPED_FILE_TEST_HOOKS
     mapped_file_test_edit_access(false);
 #endif
     if (width == 4) {
@@ -1609,6 +1829,17 @@ static void release_slot(void *ptr)
     atomic_store_explicit(&slot->owner, 0, memory_order_release);
     pthread_cond_signal(&checkpoint_available);
     pthread_mutex_unlock(&checkpoint_mutex);
+}
+
+// A thread can exit while it is collecting edits. Drop the uncommitted
+// batch and release both locks before returning its checkpoint to the pool.
+static void abandon_scope(void *slot)
+{
+    if (active.file) {
+        current = slot;
+        uint32_t error = 0;
+        owner_end(MAPPED_FILE_UNAVAILABLE, &error);
+    } else release_slot(slot);
 }
 
 static bool synchronous_fault(int code, [[maybe_unused]] void *context)
@@ -1736,7 +1967,7 @@ static void install(void)
         return;
 #endif
     }
-    if (pthread_key_create(&slot_key, release_slot) != 0) return;
+    if (pthread_key_create(&slot_key, abandon_scope) != 0) return;
     installed = sigaction(SIGBUS, &action, nullptr) == 0;
     if (!installed) pthread_key_delete(slot_key);
 }

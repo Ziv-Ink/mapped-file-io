@@ -20,6 +20,6 @@ for mode, code in (("copy", 71), ("copy_error", 0), ("ready", 72), ("editing", 7
             assert partial[:1 << 20] == original[:1 << 20] and partial != original
         else:
             assert saved.read_bytes() == original
-            expected = {"ready": original, "editing": b"B" + original[1:],
+            expected = {"ready": original, "editing": original,
                         "complete": b"B" + original[2:]}[mode]
             assert path.read_bytes() == expected

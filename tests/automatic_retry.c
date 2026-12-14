@@ -93,26 +93,11 @@ static void explicit_exits(void)
     CHECK(failures == 1 && status == MAPPED_FILE_FAULT);
 
     failures = 0;
-    MAPPED_FILE_WRITE(path, data, size, 1, status) {
-        if (!failures) RETRY(MAPPED_FILE_CHANGED);
-    } ON_ERROR {
-        CHECK(status == MAPPED_FILE_CHANGED);
-        ++failures;
-    }
-    CHECK(status == MAPPED_FILE_OK && failures == 1);
-
-    failures = 0;
     MAPPED_FILE_READ(path, data, size, 1, status) {
         RETRY(MAPPED_FILE_CHANGED);
     } ON_ERROR { ++failures; }
     CHECK(status == MAPPED_FILE_CHANGED && failures == 2);
 
-    failures = 0;
-    MAPPED_FILE_WRITE(path, data, size, 2, status) {
-        CHECK(mapped_file_overwrite(0, "x", 1) == MAPPED_FILE_OK);
-        RETRY(MAPPED_FILE_CHANGED);
-    } ON_ERROR { ++failures; }
-    CHECK(status == MAPPED_FILE_PARTIAL_WRITE && failures == 1);
     CHECK(remove(path) == 0);
 }
 

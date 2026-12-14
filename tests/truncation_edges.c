@@ -1,7 +1,14 @@
-#define _POSIX_C_SOURCE 200809L
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
+#define _DARWIN_C_SOURCE
+#endif
 #include "../mapped_file_io.h"
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <sys/file.h>
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,11 +46,11 @@ static void same_page_truncation(void)
     CHECK(touched && read_status == MAPPED_FILE_CHANGED);
 
     mapped_file_status write_status = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE("write", file_bytes, file_size, 1, write_status) {
+    MAPPED_FILE_WRITE("write", write_status) {
         CHECK(ftruncate(write_fd, (off_t)after) == 0);
         CHECK(mapped_file_overwrite(past_eof, "X", 1) == MAPPED_FILE_OK);
-    } ON_ERROR {}
-    CHECK(write_status == MAPPED_FILE_PARTIAL_WRITE);
+    }
+    CHECK(write_status == MAPPED_FILE_CHANGED);
     struct stat st;
     char first;
     CHECK(fstat(write_fd, &st) == 0 && st.st_size == (off_t)after);
@@ -149,6 +156,51 @@ static void unrelated_sigbus(void)
     puts("PASS raised SIGBUS and a paging fault outside the guarded mapping stay fatal");
 }
 
+// Start the child before the dispatcher opens any handles. Its independent
+// descriptor probes the actual kernel lock and observes publication timing.
+static void external_writer_lock(void)
+{
+    int fd = fixture("locked", 1);
+    int request[2], reply[2];
+    CHECK(pipe(request) == 0 && pipe(reply) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    char token;
+    if (!child) {
+        CHECK(close(request[1]) == 0 && close(reply[0]) == 0);
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            CHECK(read(request[0], &token, 1) == 1);
+#ifdef __APPLE__
+            int rc = flock(fd, LOCK_EX | LOCK_NB);
+#else
+            struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+            int rc = fcntl(fd, F_OFD_SETLK, &lock);
+#endif
+            if (!attempt) CHECK(rc == -1 && (errno == EAGAIN || errno == EACCES));
+            else CHECK(rc == 0);
+            char bytes[4];
+            ssize_t n = pread(fd, bytes, sizeof bytes, 0);
+            if (!attempt) CHECK(n == 1 && bytes[0] == 'H');
+            else CHECK(n == 3 && memcmp(bytes, "HIJ", 3) == 0);
+            CHECK(write(reply[1], "x", 1) == 1);
+        }
+        _exit(0);
+    }
+    mapped_file_status status;
+    CHECK(close(request[0]) == 0 && close(reply[1]) == 0);
+    MAPPED_FILE_WRITE("locked", status) {
+        CHECK(mapped_file_insert(1, "I", 1) == MAPPED_FILE_OK);
+        CHECK(mapped_file_insert(1, "J", 1) == MAPPED_FILE_OK);
+        CHECK(write(request[1], "x", 1) == 1 && read(reply[0], &token, 1) == 1);
+    }
+    CHECK(status == MAPPED_FILE_OK);
+    CHECK(write(request[1], "x", 1) == 1 && read(reply[0], &token, 1) == 1);
+    int result;
+    CHECK(waitpid(child, &result, 0) == child && WIFEXITED(result) && WEXITSTATUS(result) == 0);
+    CHECK(close(request[1]) == 0 && close(reply[0]) == 0);
+    CHECK(close(fd) == 0 && unlink("locked") == 0);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
@@ -167,6 +219,7 @@ int main(int argc, char **argv)
     else if (strcmp(argv[1], "same_size_regrowth") == 0) same_size_regrowth();
     else if (strcmp(argv[1], "external_truncation") == 0) external_truncation();
     else if (strcmp(argv[1], "unrelated_sigbus") == 0) unrelated_sigbus();
+    else if (strcmp(argv[1], "external_writer_lock") == 0) external_writer_lock();
     else abort();
     CHECK(chdir("..") == 0 && rmdir(directory) == 0);
 }

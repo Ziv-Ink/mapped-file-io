@@ -27,25 +27,31 @@ mapped_file_status first_byte(const char *path, uint8_t *out)
 mapped_file_status replace_first_byte(const char *path, uint8_t value)
 {
     mapped_file_status status;
-    MAPPED_FILE_WRITE(path, bytes, size, 0, status) {
-        if (size == 0) EXIT(MAPPED_FILE_INVALID_ARGUMENT);
+    MAPPED_FILE_WRITE(path, status) {
         mapped_file_overwrite(0, &value, 1);
-    } ON_ERROR {}
+    }
     return status;
 }
 ```
 
-Both macros take the path, names for the byte pointer and size, a retry
-budget, and a status output. The pointer is read-only in both scopes. Make
-changes with `mapped_file_overwrite`, `mapped_file_insert`, or
-`mapped_file_erase`. Edits take effect in call order. After a resize, use the
-updated pointer and size and recompute any interior pointers.
+A write scope acquires an exclusive whole-file OS lock and holds it through
+flush and final validation. Linux and Android use open-file-description locks,
+macOS uses `flock`, and Windows uses `LockFileEx`. POSIX locks are advisory.
+Read scopes coordinate within the process.
 
+Queue overwrites, inserts, and erases using offsets in the original file.
+The scope copies payloads when queued. Inserts at one offset keep their call
+order, erases remove original bytes, and the last overwrite of a surviving
+byte wins. On normal exit the writer applies the batch, resizing at most
+once. A top-level `break` or `continue` also commits. Check `status` after
+the scope. Recording or planning errors discard all edits. A failure after
+the file may have changed returns `MAPPED_FILE_PARTIAL_WRITE`.
+
+The read scope takes the path, names for its read-only byte pointer and size,
+a retry budget, and a status output.
 A budget of zero runs one attempt. A mapped-page fault or an explicit
 `RETRY(error)` can restart a replay-safe body within the budget. `EXIT(error)`
 ends the attempt without requesting a retry. Both take a non-OK status.
-A write that may already have changed the file cannot replay.
-`MAPPED_FILE_PARTIAL_WRITE` means an ordinary edit may have changed the file.
 
 `ON_ERROR` runs once per failed attempt after the library releases its
 resources, including when opening the file fails. Success skips the hook.
@@ -58,8 +64,8 @@ exits for early failure and place outward jumps and returns after the scope.
 On POSIX, an automatic local modified after the checkpoint needs `volatile`
 if you read it after a mapping fault, `EXIT`, or `RETRY` before reassigning it.
 
-For a pre-edit backup, supply a sixth argument, for example
-`MAPPED_FILE_WRITE(path, bytes, size, 0, status, "before.bin")`. Relative
+For one pre-edit backup per write scope, supply a third argument, for example
+`MAPPED_FILE_WRITE(path, status, "before.bin")`. Relative
 backup paths resolve beside the source. The library creates, flushes, and
 verifies the copy before entering the body. An existing destination causes
 entry to fail. An interruption during copying may leave an incomplete backup.

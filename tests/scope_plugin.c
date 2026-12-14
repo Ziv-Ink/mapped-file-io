@@ -22,19 +22,19 @@ EXPORT int plugin_read(const char *path, observer visit)
 EXPORT int plugin_patch(const char *path, uint8_t value)
 {
     mapped_file_status scope_status;
-    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, scope_status) {
+    MAPPED_FILE_WRITE(path, scope_status) {
         mapped_file_overwrite(0, &value, 1);
-    } ON_ERROR {}
+    }
     return scope_status;
 }
 
 EXPORT int plugin_resize(const char *path)
 {
     mapped_file_status scope_status;
-    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, scope_status) {
+    MAPPED_FILE_WRITE(path, scope_status) {
         mapped_file_insert(0, "abc", 3);
         mapped_file_erase(1, 1);
-    } ON_ERROR {}
+    }
     return scope_status;
 }
 
@@ -71,9 +71,9 @@ EXPORT int plugin_atomic(const char *path)
 EXPORT int plugin_empty_write(const char *path)
 {
     mapped_file_status scope_status;
-    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, scope_status) {
+    MAPPED_FILE_WRITE(path, scope_status) {
         break;
-    } ON_ERROR {}
+    }
     return scope_status;
 }
 
@@ -109,9 +109,9 @@ EXPORT int plugin_unrelated(const char *path)
 EXPORT int plugin_erase_all(const char *path, size_t original_size)
 {
     mapped_file_status scope_status;
-    MAPPED_FILE_WRITE(path, file_bytes, file_size, 0, scope_status) {
+    MAPPED_FILE_WRITE(path, scope_status) {
         mapped_file_erase(0, original_size);
-    } ON_ERROR {}
+    }
     return scope_status;
 }
 #endif
