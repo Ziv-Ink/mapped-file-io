@@ -1,8 +1,9 @@
-name: macOS tests
+name: Library tests
 
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -10,24 +11,88 @@ permissions:
 
 jobs:
   test:
-    name: ${{ matrix.architecture }}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - architecture: Apple Silicon
+          - name: macOS ARM64 strict
             runner: macos-15
-          - architecture: Intel
+            config: Release
+            sanitizer: none
+          - name: macOS Intel strict
             runner: macos-15-intel
+            config: Release
+            sanitizer: none
+          - name: macOS ARM64 ASan and UBSan
+            runner: macos-15
+            config: Debug
+            sanitizer: address,undefined
+          - name: Linux GCC strict
+            runner: ubuntu-24.04
+            config: Release
+            sanitizer: none
+          - name: Linux GCC ASan and UBSan
+            runner: ubuntu-24.04
+            config: Debug
+            sanitizer: address,undefined
+          - name: Linux Clang MemorySanitizer
+            runner: ubuntu-24.04
+            config: Debug
+            sanitizer: memory
+            compiler: clang-18
+          - name: Linux GCC LeakSanitizer
+            runner: ubuntu-24.04
+            config: Debug
+            sanitizer: leak
+          - name: Linux GCC ThreadSanitizer
+            runner: ubuntu-24.04
+            config: Debug
+            sanitizer: thread
+          - name: Linux Clang ThreadSanitizer
+            runner: ubuntu-24.04
+            config: Debug
+            sanitizer: thread
+            compiler: clang-18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install full-disk test dependency
+        if: runner.os == 'Linux' && matrix.sanitizer == 'none'
+        run: command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        env:
+          CC: ${{ matrix.compiler || (runner.os == 'Linux' && 'gcc-14' || 'clang') }}
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.config }}
+          -DMAPPED_FILE_IO_SANITIZER=${{ matrix.sanitizer }}
+          ${{ runner.os == 'Linux' && matrix.sanitizer == 'none' && '-DMAPPED_FILE_IO_TEST_FULL_DISK=ON' || '' }}
+          -DMAPPED_FILE_IO_TEST_OPENMP=${{ runner.os == 'Linux' && (matrix.sanitizer == 'none' || matrix.sanitizer == 'address,undefined') && 'ON' || 'OFF' }}
       - name: Build
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure --no-tests=error
+
+  windows:
+    name: Windows x64 strict (${{ matrix.sanitizer }})
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, undefined]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and test
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "vs=%%i"
+          call "%vs%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S . -B build -G Ninja "-DCMAKE_C_COMPILER=C:/Program Files/LLVM/bin/clang-cl.exe" -DCMAKE_BUILD_TYPE=Release -DMAPPED_FILE_IO_SANITIZER=${{ matrix.sanitizer }} || exit /b 1
+          cmake --build build --parallel || exit /b 1
+          ctest --test-dir build --output-on-failure --no-tests=error

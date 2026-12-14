@@ -107,7 +107,7 @@ int main(void)
                     break;
                 }
             }
-        }
+        } END_WRITE;
         CHECK(status == MAPPED_FILE_OK);
         size_t length = 0;
         for (size_t at = 0; at <= initial_length; ++at) {

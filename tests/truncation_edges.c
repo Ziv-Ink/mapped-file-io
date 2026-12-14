@@ -49,7 +49,7 @@ static void same_page_truncation(void)
     MAPPED_FILE_WRITE("write", write_status) {
         CHECK(ftruncate(write_fd, (off_t)after) == 0);
         CHECK(mapped_file_overwrite(past_eof, "X", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(write_status == MAPPED_FILE_CHANGED);
     struct stat st;
     char first;
@@ -65,32 +65,35 @@ static void same_page_truncation(void)
     puts("PASS last-page access beyond a shortened EOF without SIGBUS");
 }
 
-static void same_size_regrowth(void)
+static void check_regrowth(const char *path, bool keep_timestamp)
 {
     const size_t length = 2 * page;
     const struct timespec original[2] = {{.tv_sec = 1600000000}, {.tv_sec = 1600000000}};
     const struct timespec changed[2] = {{.tv_sec = 1600000001}, {.tv_sec = 1600000001}};
-    for (unsigned keep_timestamp = 0; keep_timestamp < 2; ++keep_timestamp) {
-        const char *path = keep_timestamp ? "same-mtime" : "changed-mtime";
-        int fd = fixture(path, length);
-        CHECK(pwrite(fd, "A", 1, (off_t)(length - 1)) == 1 && futimens(fd, original) == 0);
-        mapped_file_status result = MAPPED_FILE_OK;
-        MAPPED_FILE_READ(path, data, size, 0, result) {
-            const volatile uint8_t *view = data;
-            CHECK(size == length && view[0] == 'H' && view[length - 1] == 'A');
-            CHECK(ftruncate(fd, (off_t)page) == 0 && ftruncate(fd, (off_t)length) == 0);
-            CHECK(pwrite(fd, "J", 1, 0) == 1 && pwrite(fd, "B", 1, (off_t)(length - 1)) == 1);
-            CHECK(futimens(fd, keep_timestamp ? original : changed) == 0);
-            CHECK(view[length - 1] == 'B');
-        } ON_ERROR {}
-        // Equal identity, size and mtime are the validation limit of a read scope.
-        CHECK(result == (keep_timestamp ? MAPPED_FILE_OK : MAPPED_FILE_CHANGED));
-        mapped_file_status fresh = MAPPED_FILE_OK;
-        MAPPED_FILE_READ(path, data, size, 0, fresh) {
-            CHECK(size == length && data[0] == 'J' && data[length - 1] == 'B');
-        } ON_ERROR {}
-        CHECK(fresh == MAPPED_FILE_OK && close(fd) == 0 && unlink(path) == 0);
-    }
+    int fd = fixture(path, length);
+    CHECK(pwrite(fd, "A", 1, (off_t)(length - 1)) == 1 && futimens(fd, original) == 0);
+    mapped_file_status result = MAPPED_FILE_OK;
+    MAPPED_FILE_READ(path, data, size, 0, result) {
+        const volatile uint8_t *view = data;
+        CHECK(size == length && view[0] == 'H' && view[length - 1] == 'A');
+        CHECK(ftruncate(fd, (off_t)page) == 0 && ftruncate(fd, (off_t)length) == 0);
+        CHECK(pwrite(fd, "J", 1, 0) == 1 && pwrite(fd, "B", 1, (off_t)(length - 1)) == 1);
+        CHECK(futimens(fd, keep_timestamp ? original : changed) == 0);
+        CHECK(view[length - 1] == 'B');
+    } ON_ERROR {}
+    // Equal identity, size and mtime are the validation limit of a read scope.
+    CHECK(result == (keep_timestamp ? MAPPED_FILE_OK : MAPPED_FILE_CHANGED));
+    mapped_file_status fresh = MAPPED_FILE_OK;
+    MAPPED_FILE_READ(path, data, size, 0, fresh) {
+        CHECK(size == length && data[0] == 'J' && data[length - 1] == 'B');
+    } ON_ERROR {}
+    CHECK(fresh == MAPPED_FILE_OK && close(fd) == 0 && unlink(path) == 0);
+}
+
+static void same_size_regrowth(void)
+{
+    check_regrowth("changed-mtime", false);
+    check_regrowth("same-mtime", true);
     puts("PASS shrink/regrow detects a new mtime and demonstrates the restored-mtime limit");
 }
 
@@ -192,7 +195,7 @@ static void external_writer_lock(void)
         CHECK(mapped_file_insert(1, "I", 1) == MAPPED_FILE_OK);
         CHECK(mapped_file_insert(1, "J", 1) == MAPPED_FILE_OK);
         CHECK(write(request[1], "x", 1) == 1 && read(reply[0], &token, 1) == 1);
-    }
+    } END_WRITE;
     CHECK(status == MAPPED_FILE_OK);
     CHECK(write(request[1], "x", 1) == 1 && read(reply[0], &token, 1) == 1);
     int result;

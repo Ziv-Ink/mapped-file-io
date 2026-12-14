@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string] $Probe)
+param([Parameter(Mandatory)][string] $Probe, [string] $FullDiskPython)
 $ErrorActionPreference = 'Stop'
 $user = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (!$user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -21,6 +21,18 @@ try {
     ) | Set-Content -LiteralPath $commands -Encoding Default
     diskpart.exe /s $commands
     if ($LASTEXITCODE) { throw "DiskPart failed with exit code $LASTEXITCODE" }
+
+    if ($FullDiskPython) {
+        $work = New-Item -ItemType Directory -Path (Join-Path $mount 'full-disk')
+        Push-Location $work.FullName
+        try {
+            & $FullDiskPython (Join-Path $PSScriptRoot 'full_disk.py') --mounted $Probe
+            if ($LASTEXITCODE) { throw "Full-disk probe failed with exit code $LASTEXITCODE" }
+        } finally {
+            Pop-Location
+        }
+        return
+    }
 
     $path = Join-Path $mount 'sample.bin'
     $bytes = New-Object byte[] (8MB)

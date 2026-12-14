@@ -41,7 +41,8 @@ typedef enum {
 // Keep the path valid for all attempts.
 //
 // MAPPED_FILE_WRITE(path, status[, backup_path]) acquires an exclusive whole-file
-// OS lock, queues edits, and commits on normal scope exit. Check status afterward.
+// OS lock, queues edits, and commits at END_WRITE. Check status afterward.
+// A Windows exception escaping the body abandons the queue and releases the lock.
 // A top-level break or continue also commits. Do not return or goto out of the body.
 // There is no write retry. POSIX file locks coordinate cooperating processes.
 //
@@ -66,7 +67,8 @@ typedef enum {
 //
 // Write backups
 // A backup path creates a flushed pre-edit copy before body entry. Relative
-// paths resolve beside the source. Existing backups are never overwritten.
+// paths resolve beside the source. On POSIX, entry also requires a successful
+// fsync of the backup's parent directory. Existing backups are never overwritten.
 // A null path skips the backup. Interrupted or failed copies may leave an
 // incomplete backup. Coordinate external writers to both files.
 //
@@ -93,6 +95,7 @@ mapped_file_status mapped_file_erase(size_t offset, size_t count);
 // readable bytes at source and must fit within one naturally aligned 4- or
 // 8-byte word wholly inside the file. Coordinate all writers to that word:
 // the store can overwrite a concurrent external change to neighboring bytes.
+// Use separate synchronization to publish unrelated shared data.
 // OK confirms the word store, synchronous flush, and final identity and size
 // checks. WRITE_UNCONFIRMED means the store may have happened. Every other
 // failure precedes the store. A zero count skips file access.
@@ -136,12 +139,15 @@ typedef struct {
 mapped_file_detail_writer mapped_file_detail_write_begin(const char *, mapped_file_status *, const char *);
 void mapped_file_detail_commit(mapped_file_detail_writer *);
 void mapped_file_detail_abandon(mapped_file_detail_writer *);
-// clang-cl can crash compiling this cleanup attribute alongside a read scope's
-// SEH handlers. Normal write-scope exit commits through the loop on Windows.
-#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
-#define MAPPED_FILE_DETAIL_WRITE_CLEANUP __attribute__((cleanup(mapped_file_detail_abandon)))
-#else
+// The write body is a single-iteration loop so break and continue both commit.
+#if defined(_WIN32)
 #define MAPPED_FILE_DETAIL_WRITE_CLEANUP
+#define MAPPED_FILE_DETAIL_WRITE_TRY __try {
+#define MAPPED_FILE_DETAIL_WRITE_FINALLY } __finally { mapped_file_detail_abandon(&mfio_writer); }
+#else
+#define MAPPED_FILE_DETAIL_WRITE_CLEANUP __attribute__((cleanup(mapped_file_detail_abandon)))
+#define MAPPED_FILE_DETAIL_WRITE_TRY
+#define MAPPED_FILE_DETAIL_WRITE_FINALLY
 #endif
 // On POSIX these values must survive a deliberate jump to the checkpoint.
 typedef struct {
@@ -158,12 +164,12 @@ void mapped_file_detail_advance(mapped_file_detail_scope *);
 
 #if defined(_WIN32)
 #include <excpt.h>
-int mapped_file_detail_filter(const mapped_file_detail_lease *, const void *);
+int mapped_file_detail_filter(const void *);
 #define MAPPED_FILE_DETAIL_TRANSFER __leave
 #define MAPPED_FILE_DETAIL_TRY __try { __try {
 #define MAPPED_FILE_DETAIL_END \
-    } __except (mapped_file_detail_filter(&mfio_lease, GetExceptionInformation())) { \
-        mfio_scope.status = MAPPED_FILE_FAULT; \
+    } __except (mapped_file_detail_filter(GetExceptionInformation())) { \
+        mfio_lease.scope->status = MAPPED_FILE_FAULT; \
     } } __finally { mapped_file_detail_end(&mfio_lease, &mfio_request); }
 #else
 #include <setjmp.h>
@@ -181,12 +187,12 @@ enum { mapped_file_detail_fault_jump = 1, mapped_file_detail_exit_jump = 2 };
     sigjmp_buf mfio_env; \
     switch (sigsetjmp(mfio_env, 0)) { \
     case mapped_file_detail_fault_jump: \
-        mfio_scope.status = mapped_file_detail_recover(&mfio_lease); \
+        mfio_lease.scope->status = mapped_file_detail_recover(&mfio_lease); \
         break; \
     case mapped_file_detail_exit_jump: break; \
     default: \
         if (!mapped_file_detail_arm(&mfio_lease, &mfio_env)) { \
-            mfio_scope.status = MAPPED_FILE_UNAVAILABLE; \
+            mfio_lease.scope->status = MAPPED_FILE_UNAVAILABLE; \
         } else {
 #define MAPPED_FILE_DETAIL_END \
         } } pthread_cleanup_pop(0); mapped_file_detail_end(&mfio_lease, &mfio_request);
@@ -195,29 +201,43 @@ enum { mapped_file_detail_fault_jump = 1, mapped_file_detail_exit_jump = 2 };
 // Each iteration runs one phase. The attempt acquires the lease, guards the
 // body, and releases the lease. Success ends the loop. On failure the next
 // iteration runs ON_ERROR, then advances to a retry or ends the loop.
-#define MAPPED_FILE_DETAIL_BEGIN(source, retries, result) \
-    for (mapped_file_detail_scope mfio_scope = {.args = {(source), (retries)}, .output = &(result)}; \
-         mfio_scope.phase != mapped_file_detail_finished; mapped_file_detail_advance(&mfio_scope)) \
-        if (mfio_scope.phase == mapped_file_detail_attempt) { \
+#define MAPPED_FILE_DETAIL_JOIN_IMPL(name, line) name ## line
+#define MAPPED_FILE_DETAIL_JOIN(name, line) MAPPED_FILE_DETAIL_JOIN_IMPL(name, line)
+// A recovery hook may start another scope while the outer phase loop is alive.
+#define MAPPED_FILE_DETAIL_BEGIN(source, retries, result, scope) \
+    for (mapped_file_detail_scope scope = {.args = {(source), (retries)}, .output = &(result)}; \
+         scope.phase != mapped_file_detail_finished; mapped_file_detail_advance(&scope)) \
+        if (scope.phase == mapped_file_detail_attempt) { \
             mapped_file_detail_lease mfio_lease = \
-                mapped_file_detail_begin(&mfio_scope); \
+                mapped_file_detail_begin(&scope); \
             if (mfio_lease.owner) { \
                 volatile mapped_file_detail_request mfio_request = {}; \
                 MAPPED_FILE_DETAIL_TRY
 
 #define MAPPED_FILE_READ(path, bytes_name, size_name, retries, result) \
-    MAPPED_FILE_DETAIL_BEGIN(path, retries, result) \
+    MAPPED_FILE_DETAIL_BEGIN(path, retries, result, MAPPED_FILE_DETAIL_JOIN(mfio_scope_, __LINE__)) \
     [[maybe_unused]] const uint8_t *const bytes_name = mfio_lease.bytes; \
     [[maybe_unused]] const size_t size_name = mfio_lease.length; \
     do
 
 #define MAPPED_FILE_DETAIL_BACKUP() nullptr
-#define MAPPED_FILE_DETAIL_BACKUP_PATH(path) (path)
-#define MAPPED_FILE_WRITE(path_arg, result, ...) \
-    for (mapped_file_detail_writer mfio_writer MAPPED_FILE_DETAIL_WRITE_CLEANUP = mapped_file_detail_write_begin( \
-             (path_arg), &(result), MAPPED_FILE_DETAIL_BACKUP ## __VA_OPT__(_PATH)(__VA_ARGS__)); \
-         mfio_writer.owner; mapped_file_detail_commit(&mfio_writer)) \
-        for (bool mfio_body = true; mfio_body; mfio_body = false)
+#define MAPPED_FILE_DETAIL_BACKUP_PATH(path, end) (path)
+// Supply an explicit empty argument for C23 compilers with pre-C23 variadic diagnostics.
+#define MAPPED_FILE_WRITE(...) MAPPED_FILE_DETAIL_WRITE(__VA_ARGS__,)
+#define MAPPED_FILE_DETAIL_WRITE(path_arg, result, ...) \
+    do { \
+        mapped_file_detail_writer mfio_writer MAPPED_FILE_DETAIL_WRITE_CLEANUP = mapped_file_detail_write_begin( \
+            (path_arg), &(result), MAPPED_FILE_DETAIL_BACKUP ## __VA_OPT__(_PATH)(__VA_ARGS__)); \
+        if (mfio_writer.owner) { \
+            MAPPED_FILE_DETAIL_WRITE_TRY \
+            do
+
+#define END_WRITE \
+            while (false); \
+            mapped_file_detail_commit(&mfio_writer); \
+            MAPPED_FILE_DETAIL_WRITE_FINALLY \
+        } \
+    } while (false)
 
 #define MAPPED_FILE_DETAIL_EXIT(reason, again) do { \
     mapped_file_detail_request_exit(&mfio_request, (reason), (again)); \

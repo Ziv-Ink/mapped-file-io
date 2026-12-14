@@ -124,7 +124,13 @@ extern void mapped_file_test_after_flush(void);
 extern void mapped_file_test_before_upgrade(void);
 #endif
 extern uint32_t mapped_file_test_backup_copy(void);
+#ifndef _WIN32
+extern uint32_t mapped_file_test_backup_dir_sync(void);
+#endif
 extern uint32_t mapped_file_test_resize_error(void);
+extern void mapped_file_test_source_resize(void);
+extern void mapped_file_test_backup_created(void);
+extern void mapped_file_test_move(size_t source, size_t dest, size_t count);
 extern uint32_t mapped_file_test_remap_error(void);
 extern uint32_t mapped_file_test_view_flush(size_t, size_t);
 extern uint32_t mapped_file_test_descriptor_sync(void);
@@ -319,7 +325,7 @@ static mapped_file_status upgrade_writer_handle(entry *e, uint32_t *error)
 #if defined(MAPPED_FILE_TEST_HOOKS) && !defined(_WIN32) && !defined(__ANDROID__)
     mapped_file_test_before_upgrade();
 #endif
-    intptr_t upgrade;
+    intptr_t upgrade = -1;
     metadata info;
     *error = open_native(active.path, writable, &upgrade, &info);
     if (*error) return MAPPED_FILE_IO_ERROR;
@@ -769,7 +775,7 @@ static mapped_file_status plan_edits(write_plan *plan, size_t original)
                 if (at + edit->count > erased_until) erased_until = at + edit->count;
                 break;
             case overwrite: push_overwrite(heap, used++, edit); break;
-            default: abort(); // Atomic patches bypass the planner.
+            case atomic_patch: abort(); // Atomic patches bypass the planner.
             }
             if (!fits) break;
         }
@@ -816,6 +822,9 @@ static uint32_t resize_batch(entry *e, size_t size)
 
 static void move_piece(entry *e, const write_piece *piece)
 {
+#ifdef MAPPED_FILE_TEST_HOOKS
+    mapped_file_test_move(piece->source, piece->dest, piece->count);
+#endif
     record_flush_range(piece->dest, piece->count, e->baseline.size);
 #if defined(MAPPED_FILE_TEST_HOOKS) && !defined(_WIN32)
     mapped_file_test_edit_access(false);
@@ -1159,7 +1168,7 @@ mapped_file_status mapped_file_atomic_overwrite(const char *path, uint64_t at,
     mapped_file_status scope_status;
     MAPPED_FILE_WRITE(path, scope_status) {
         d->edit(atomic_patch, at, src, n);
-    }
+    } END_WRITE;
     return scope_status;
 }
 
@@ -1326,6 +1335,9 @@ static uint32_t unmap_native(entry *e)
 
 static uint32_t resize_native(entry *e, size_t size)
 {
+#ifdef MAPPED_FILE_TEST_HOOKS
+    if (e == active.file) mapped_file_test_source_resize();
+#endif
     FILE_END_OF_FILE_INFO extent = {};
     extent.EndOfFile.QuadPart = (LONGLONG)size;
     return SetFileInformationByHandle((HANDLE)e->file, FileEndOfFileInfo, &extent, sizeof extent)
@@ -1369,6 +1381,9 @@ static uint32_t create_snapshot(const char *destination, metadata *captured)
         file = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
                            nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) error = GetLastError();
+#ifdef MAPPED_FILE_TEST_HOOKS
+        else mapped_file_test_backup_created();
+#endif
     }
     free(name);
     if (!error) error = handle_metadata(file, captured);
@@ -1400,7 +1415,8 @@ static uint32_t create_snapshot(const char *destination, metadata *captured)
 static bool atomic_supported(unsigned width) { return width == 4 || sizeof(void *) == 8; }
 static void atomic_native(entry *e, size_t at, unsigned width, const void *src, size_t n)
 {
-    uint8_t *p = e->bytes + at - at % width;
+    // Mapping bases are page-aligned. Round the file offset down to a word boundary.
+    void *p = e->bytes + (at - at % width);
     if (width == 4) {
         LONG word;
         memcpy(&word, p, sizeof word);
@@ -1436,15 +1452,17 @@ static int owner_filter(const void *exception)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-int mapped_file_detail_filter(const mapped_file_detail_lease *lease, const void *exception)
-{
-    const mapped_dispatcher *d = lease->owner;
-    return d->filter(exception);
-}
-
 enum { dispatcher_pipe_wait_ms = 5000 };
 static SRWLOCK discovery_mutex = SRWLOCK_INIT;
 static PVOID volatile cached_dispatcher;
+
+int mapped_file_detail_filter(const void *exception)
+{
+    // Scope entry already published the owner. Reading it here keeps the SEH
+    // filter independent of the caller's ASan-instrumented stack frame.
+    const mapped_dispatcher *d = InterlockedCompareExchangePointer(&cached_dispatcher, nullptr, nullptr);
+    return d->filter(exception);
+}
 
 static DWORD WINAPI serve_dispatcher(void *context)
 {
@@ -1582,6 +1600,9 @@ static const mapped_dispatcher *get_dispatcher(void)
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <android/dlext.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/loader.h>
 #include <mach/mach.h>
@@ -1643,6 +1664,18 @@ static void cancel_admission(void *context)
     free(active.path);
 }
 
+// pthread_cleanup_push may establish a jump point. Keep queue construction
+// outside that frame and release the same retained reference on either exit.
+static uint32_t wait_for_admission(admission_wait wait)
+{
+    int error;
+    pthread_cleanup_push(cancel_admission, &wait);
+    error = pthread_cond_wait(&wait.queue->condition, &pool_mutex);
+    pthread_cleanup_pop(0);
+    release_queue(wait.queue);
+    return (uint32_t)error;
+}
+
 static uint32_t wait_file(wait_queue **slot, entry *pending, intptr_t opened)
 {
     wait_queue *queue = *slot;
@@ -1659,13 +1692,7 @@ static uint32_t wait_file(wait_queue **slot, entry *pending, intptr_t opened)
     }
     // The queue can outlive an evicted entry until the last waiter wakes.
     ++queue->refs;
-    admission_wait wait = {queue, pending, opened};
-    int error;
-    pthread_cleanup_push(cancel_admission, &wait);
-    error = pthread_cond_wait(&queue->condition, &pool_mutex);
-    pthread_cleanup_pop(0);
-    release_queue(queue);
-    return (uint32_t)error;
+    return wait_for_admission((admission_wait){queue, pending, opened});
 }
 
 static void wake_file(wait_queue *queue)
@@ -1685,7 +1712,7 @@ static uint32_t path_key(const char *path, char **key)
         return *key ? 0 : ENOMEM;
     }
     char *cwd = getcwd(nullptr, 0);
-    if (!cwd) return errno;
+    if (!cwd) return native_error();
     size_t dir = strlen(cwd), name = strlen(path);
     *key = malloc(dir + 1 + name + 1);
     if (*key) {
@@ -1717,7 +1744,7 @@ static uint32_t open_native(const char *path, enum access_mode mode, intptr_t *f
     do {
         fd = open(path, (mode == writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NONBLOCK);
     } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return errno;
+    if (fd < 0) return native_error();
     struct stat st;
     uint32_t error = fstat(fd, &st) == 0 ? from_stat(&st, out) : (uint32_t)errno;
     if (error) close(fd);
@@ -1736,20 +1763,23 @@ static uint32_t map_native(entry *e)
     if (!e->baseline.size) return 0;
     void *p = mmap(nullptr, e->baseline.size, PROT_READ | (e->writable ? PROT_WRITE : 0),
                    MAP_SHARED, (int)e->file, 0);
-    if (p == MAP_FAILED) return errno;
+    if (p == MAP_FAILED) return native_error();
     e->bytes = p;
     return 0;
 }
 
 static uint32_t unmap_native(entry *e)
 {
-    if (e->bytes && munmap(e->bytes, e->baseline.size) != 0) return errno;
+    if (e->bytes && munmap(e->bytes, e->baseline.size) != 0) return native_error();
     e->bytes = nullptr;
     return 0;
 }
 
 static uint32_t resize_native(entry *e, size_t size)
 {
+#ifdef MAPPED_FILE_TEST_HOOKS
+    if (e == active.file) mapped_file_test_source_resize();
+#endif
     return ftruncate((int)e->file, (off_t)size) == 0 ? 0 : (uint32_t)errno;
 }
 
@@ -1776,7 +1806,7 @@ static uint32_t sync_native(const entry *e)
     return sync_file((int)e->file);
 }
 
-static uint32_t create_snapshot(const char *destination, metadata *captured)
+static uint32_t create_snapshot_at(int dir_fd, const char *name, metadata *captured)
 {
     int source = (int)active.file->file;
     uint32_t error = sync_file(source);
@@ -1784,9 +1814,12 @@ static uint32_t create_snapshot(const char *destination, metadata *captured)
     int fd;
     lock_directory();
     do {
-        fd = open(destination, O_CREAT | O_EXCL | O_CLOEXEC | O_RDWR, 0600);
+        fd = openat(dir_fd, name, O_CREAT | O_EXCL | O_CLOEXEC | O_RDWR, 0600);
     } while (fd < 0 && errno == EINTR);
     struct stat st;
+#ifdef MAPPED_FILE_TEST_HOOKS
+    if (fd >= 0) mapped_file_test_backup_created();
+#endif
     error = fd >= 0 && fstat(fd, &st) == 0 ? from_stat(&st, captured) : (uint32_t)errno;
     if (!error && !reserve_backup_locked(captured, &error) && !error) error = EBUSY;
     unlock_directory();
@@ -1809,7 +1842,29 @@ static uint32_t create_snapshot(const char *destination, metadata *captured)
     if (!error) error = flush_full(&copy);
     uint32_t unmap = unmap_native(&copy);
     if (!error) error = unmap;
-    if (close(fd) && !error) error = errno;
+    if (close(fd) && !error) error = native_error();
+    return error;
+}
+
+static uint32_t create_snapshot(const char *destination, metadata *captured)
+{
+    const char *slash = strrchr(destination, '/');
+    char *parent = slash ? strndup(destination, (size_t)(slash - destination) + 1) : nullptr;
+    if (slash && !parent) return memory_error();
+    int dir_fd;
+    do {
+        dir_fd = open(parent ? parent : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (dir_fd < 0 && errno == EINTR);
+    uint32_t error = dir_fd < 0 ? native_error() : 0;
+    free(parent);
+    if (error) return error;
+    // Create and sync through the same directory handle even if its path moves.
+    error = create_snapshot_at(dir_fd, slash ? slash + 1 : destination, captured);
+#ifdef MAPPED_FILE_TEST_HOOKS
+    if (!error) error = mapped_file_test_backup_dir_sync();
+#endif
+    if (!error) error = sync_file(dir_fd);
+    if (close(dir_fd) && !error) error = native_error();
     return error;
 }
 
@@ -1820,20 +1875,23 @@ static bool atomic_supported(unsigned width)
 
 static void atomic_native(entry *e, size_t at, unsigned width, const void *src, size_t n)
 {
-    uint8_t *p = e->bytes + at - at % width;
+    // Mapping bases are page-aligned. Round the file offset down to a word boundary.
+    void *p = e->bytes + (at - at % width);
 #ifdef MAPPED_FILE_TEST_HOOKS
     mapped_file_test_edit_access(false);
 #endif
+    // The exclusive writer scope synchronizes file access. The mapped store
+    // only needs to replace one word atomically, even when that store faults.
     if (width == 4) {
         uint32_t word = __atomic_load_n((uint32_t *)p, __ATOMIC_RELAXED);
         memcpy((uint8_t *)&word + at % width, src, n);
         mark_atomic_store();
-        __atomic_store_n((uint32_t *)p, word, __ATOMIC_RELEASE);
+        __atomic_store_n((uint32_t *)p, word, __ATOMIC_RELAXED);
     } else {
         uint64_t word = __atomic_load_n((uint64_t *)p, __ATOMIC_RELAXED);
         memcpy((uint8_t *)&word + at % width, src, n);
         mark_atomic_store();
-        __atomic_store_n((uint64_t *)p, word, __ATOMIC_RELEASE);
+        __atomic_store_n((uint64_t *)p, word, __ATOMIC_RELAXED);
     }
 }
 
@@ -1916,7 +1974,7 @@ static _Atomic(crash_handler) android_crash_handler;
 static bool android_system_handler(const struct sigaction *action)
 {
     if (action->sa_handler == SIG_IGN || (action->sa_flags & SA_SIGINFO) == 0 ||
-        (action->sa_flags & SA_RESETHAND) != 0 || !atomic_is_lock_free(&android_crash_handler)) {
+        ((unsigned)action->sa_flags & (unsigned)SA_RESETHAND) != 0 || !atomic_is_lock_free(&android_crash_handler)) {
         return false;
     }
     const uintptr_t base = getauxval(AT_BASE);
@@ -2151,6 +2209,28 @@ static bool dispatcher_peer_is_local(int connection)
 #endif
 }
 
+#ifdef __ANDROID__
+// PluginHost unlinks its temporary .so after loading it. Keep its file identity
+// until election so Bionic can retain this exact image, even after an unlink.
+static int dispatcher_image_fd = -1;
+
+__attribute__((constructor)) static void remember_dispatcher_image(void)
+{
+    Dl_info image;
+    if (dladdr(&local_dispatcher, &image) && image.dli_fname) {
+        dispatcher_image_fd = open(image.dli_fname, O_RDONLY | O_CLOEXEC);
+    }
+}
+
+__attribute__((destructor)) static void release_dispatcher_image_fd(void)
+{
+    if (dispatcher_image_fd >= 0) {
+        close(dispatcher_image_fd);
+        dispatcher_image_fd = -1;
+    }
+}
+#endif
+
 static bool pin_dispatcher_image(void)
 {
     Dl_info image;
@@ -2168,6 +2248,12 @@ static bool pin_dispatcher_image(void)
     }
 #endif
     // Keep this loader reference for the lifetime of the process.
+#ifdef __ANDROID__
+    if (dispatcher_image_fd >= 0) {
+        const android_dlextinfo info = {.flags = ANDROID_DLEXT_USE_LIBRARY_FD, .library_fd = dispatcher_image_fd};
+        return android_dlopen_ext(image.dli_fname, RTLD_NOW | RTLD_NOLOAD, &info) != nullptr;
+    }
+#endif
     return dlopen(image.dli_fname, RTLD_NOW | RTLD_NOLOAD) != nullptr;
 }
 
@@ -2420,6 +2506,9 @@ static const mapped_dispatcher *get_dispatcher(void)
         result = atomic_load_explicit(&cached_dispatcher, memory_order_relaxed);
         if (!result) {
             result = compatible(discover_dispatcher());
+#ifdef __ANDROID__
+            if (result) release_dispatcher_image_fd();
+#endif
             atomic_store_explicit(&cached_dispatcher, result, memory_order_release);
         }
         pthread_mutex_unlock(&discovery_mutex);

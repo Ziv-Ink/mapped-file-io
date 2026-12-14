@@ -85,7 +85,7 @@ static void write_after_truncate(const char *path, int fd, gate *g, int worker, 
         if (dirty || worker != 1) CHECK(mapped_file_overwrite(0, &value, 1) == MAPPED_FILE_OK);
         rendezvous(g);
         if (worker == 1) CHECK(ftruncate(fd, (off_t)page) == 0);
-    }
+    } END_WRITE;
     CHECK(status == (worker == 1 ? MAPPED_FILE_CHANGED : MAPPED_FILE_OK));
 }
 
@@ -154,7 +154,7 @@ static void outer_scope_write(void)
             CHECK(omp_get_num_threads() == workers && omp_get_thread_num() == i);
             worker_status[i] = mapped_file_overwrite((size_t)i, "A", 1);
         }
-    }
+    } END_WRITE;
     CHECK(status == MAPPED_FILE_OK && worker_status[0] == MAPPED_FILE_OK);
     for (int i = 1; i < workers; ++i) CHECK(worker_status[i] == MAPPED_FILE_UNAVAILABLE);
     uint8_t bytes[workers];

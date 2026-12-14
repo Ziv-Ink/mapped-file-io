@@ -36,7 +36,7 @@ static void create_fixture(const char *path)
 static void run(const char *path, unsigned budget, unsigned faults)
 {
     volatile unsigned attempts = 0;
-    unsigned failures = 0;
+    volatile unsigned failures = 0;
     create_fixture(path);
     mapped_file_status scope_status;
     MAPPED_FILE_READ(path, data, size, budget, scope_status) {
@@ -65,7 +65,7 @@ static void explicit_exits(void)
     const char *path = "explicit-exits.bin";
     create_fixture(path);
     mapped_file_status status;
-    unsigned failures = 0;
+    volatile unsigned failures = 0;
     volatile unsigned evaluations = 0;
     const mapped_file_status mfio_reason = MAPPED_FILE_CHANGED;
     MAPPED_FILE_READ(path, data, size, 2, status) {
@@ -108,7 +108,7 @@ int main(void)
     CHECK(sigemptyset(&action.sa_mask) == 0 && sigaction(SIGBUS, &action, nullptr) == 0);
 #endif
     mapped_file_status status;
-    unsigned open_failures = 0;
+    volatile unsigned open_failures = 0;
     MAPPED_FILE_READ("missing-dir/file", data, size, 2, status) { abort(); }
     ON_ERROR {
         CHECK(status == MAPPED_FILE_IO_ERROR);

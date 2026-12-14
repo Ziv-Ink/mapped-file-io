@@ -45,6 +45,19 @@ static void check_bytes(const char *path, const char *expected)
 static unsigned flushes;
 static bool fail_flush, fail_resize, fail_remap;
 static unsigned resizes;
+static const char *commit_stop;
+static unsigned move_count;
+
+static void pause_commit(const char *phase)
+{
+    if (commit_stop && strcmp(commit_stop, phase) == 0) {
+        puts(phase);
+        fflush(stdout);
+        // The parent keeps stdin open and kills this process at the checkpoint.
+        (void)getchar();
+        abort();
+    }
+}
 static const char *replace_after_flush;
 static char replacement[96];
 #ifdef _WIN32
@@ -96,6 +109,7 @@ static size_t test_page_size(void)
 
 uint32_t mapped_file_test_flush_error(void)
 {
+    pause_commit("before_flush");
     ++flushes;
     return fail_flush ? test_io_error : 0;
 }
@@ -114,13 +128,98 @@ void mapped_file_test_after_flush(void)
 
 uint32_t mapped_file_test_resize_error(void)
 {
-    ++resizes;
     return fail_resize ? test_io_error : 0;
 }
 
 uint32_t mapped_file_test_remap_error(void)
 {
+    pause_commit("after_resize");
     return fail_remap ? test_io_error : 0;
+}
+
+void mapped_file_test_source_resize(void) { ++resizes; }
+
+static const char batch_input[] = "ABCDEFGHIJKL";
+static const char *batch_expected;
+static bool moved[sizeof batch_input - 1];
+static unsigned backups_created;
+
+void mapped_file_test_backup_created(void)
+{
+    if (batch_expected) ++backups_created;
+}
+
+void mapped_file_test_move(size_t source, size_t dest, size_t count)
+{
+    if (commit_stop && ++move_count == 2) pause_commit("between_moves");
+    if (!batch_expected) return;
+    CHECK(source < sizeof moved / sizeof moved[0] && count <= sizeof batch_input - 1 - source);
+    CHECK(dest <= strlen(batch_expected) && count <= strlen(batch_expected) - dest);
+    for (size_t i = 0; i < count; ++i) {
+        CHECK(!moved[source + i] && source != dest);
+        CHECK(batch_input[source + i] == batch_expected[dest + i]);
+        moved[source + i] = true;
+    }
+}
+
+static void check_batch_work(const char *prefix)
+{
+    const char *outputs[] = {"ABxyzCDpqGHJKL", "AFGpqJKL", "AxyBCmIJKLuv", "ABpqrFGHIJKL"};
+    for (unsigned test = 0; test < sizeof outputs / sizeof outputs[0]; ++test) {
+        for (unsigned with_backup = 0; with_backup <= 1; ++with_backup) {
+            char path[88], backup[96];
+            snprintf(path, sizeof path, "%s-%u-%u", prefix, test, with_backup);
+            snprintf(backup, sizeof backup, "%s-backup", path);
+            FILE *f = open_test_file(path, "wbx");
+            CHECK(fputs(batch_input, f) >= 0 && fclose(f) == 0);
+            batch_expected = outputs[test];
+            memset(moved, 0, sizeof moved);
+            backups_created = resizes = 0;
+            mapped_file_status status;
+            MAPPED_FILE_WRITE(path, status, with_backup ? backup : nullptr) {
+                CHECK(backups_created == with_backup && !resizes);
+                switch (test) {
+                case 0:
+                    mapped_file_insert(2, "xy", 2);
+                    mapped_file_insert(2, "z", 1);
+                    mapped_file_overwrite(4, "pq", 2);
+                    mapped_file_erase(8, 1);
+                    break;
+                case 1:
+                    mapped_file_erase(1, 3);
+                    mapped_file_erase(3, 2);
+                    mapped_file_overwrite(7, "pq", 2);
+                    break;
+                case 2:
+                    mapped_file_insert(1, "xy", 2);
+                    mapped_file_erase(4, 4);
+                    mapped_file_insert(12, "uv", 2);
+                    mapped_file_overwrite(3, "mn", 2);
+                    mapped_file_overwrite(4, "q", 1);
+                    continue;  // Leaving the write body this way still commits.
+                default:
+                    mapped_file_overwrite(2, "pxx", 3);
+                    mapped_file_overwrite(3, "qr", 2);
+                }
+                CHECK(!resizes);
+            } END_WRITE;
+            CHECK(status == MAPPED_FILE_OK && backups_created == with_backup);
+            CHECK(resizes == (strlen(batch_expected) != sizeof batch_input - 1));
+            f = open_test_file(path, "rb");
+            for (size_t i = 0; batch_expected[i]; ++i) CHECK(fgetc(f) == batch_expected[i]);
+            CHECK(fgetc(f) == EOF && !ferror(f) && fclose(f) == 0);
+            for (size_t i = 0; i < sizeof batch_input - 1; ++i) {
+                const char *final = strchr(batch_expected, batch_input[i]);
+                CHECK(moved[i] == (final && (size_t)(final - batch_expected) != i));
+            }
+            batch_expected = nullptr;
+            if (with_backup) {
+                check_bytes(backup, batch_input);
+                CHECK(remove(backup) == 0);
+            }
+            CHECK(remove(path) == 0);
+        }
+    }
 }
 
 static void check_exit_native_error(const char *path)
@@ -141,7 +240,7 @@ static mapped_file_status finish_inside_write(const char *path)
     MAPPED_FILE_WRITE(path, status) {
         CHECK(mapped_file_overwrite(0, "E", 1) == MAPPED_FILE_OK);
         break;
-    }
+    } END_WRITE;
     return status;
 }
 
@@ -173,7 +272,7 @@ static void check_partial_edits(const char *path)
     mapped_file_status shrink = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, shrink) {
         CHECK(mapped_file_erase(2, 2) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     fail_resize = false;
     CHECK(shrink == MAPPED_FILE_PARTIAL_WRITE);
     check_bytes(path, "abefghijklkl");
@@ -182,7 +281,7 @@ static void check_partial_edits(const char *path)
     mapped_file_status grow = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, grow) {
         CHECK(mapped_file_insert(2, "XY", 2) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     fail_remap = false;
     CHECK(grow == MAPPED_FILE_PARTIAL_WRITE);
     mapped_file_status recovered = MAPPED_FILE_OK;
@@ -205,6 +304,27 @@ void mapped_file_test_edit_access(bool after_store_marker)
     CHECK(ftruncate(fd, edit_fault_size) == 0);
 }
 
+static void check_atomic_faults(const char *path, int fd, size_t page, size_t width)
+{
+    for (volatile unsigned after = 0; after < 2; ++after) {
+        CHECK(ftruncate(fd, (off_t)(3 * page)) == 0);
+        // Observe the new length so the atomic scope starts with a fresh map.
+        mapped_file_status stale = MAPPED_FILE_OK;
+        MAPPED_FILE_READ(path, data, size, 0, stale) {} ON_ERROR {}
+        CHECK(stale == MAPPED_FILE_CHANGED);
+        fault_after_store_marker = after != 0;
+        edit_fault_fd = fd;
+        mapped_file_status patched = mapped_file_atomic_overwrite(path, 2 * page, "ABCDEFGH", width);
+        CHECK(patched == (after ? MAPPED_FILE_WRITE_UNCONFIRMED : MAPPED_FILE_FAULT));
+        CHECK(edit_fault_fd == -1);
+        mapped_file_status recovered = MAPPED_FILE_OK;
+        MAPPED_FILE_READ(path, data, size, 0, recovered) {
+            CHECK(size == page && data[0] == 0);
+        } ON_ERROR {}
+        CHECK(recovered == MAPPED_FILE_OK);
+    }
+}
+
 static void check_in_edit_faults(const char *path)
 {
     size_t page = test_page_size();
@@ -219,7 +339,7 @@ static void check_in_edit_faults(const char *path)
         CHECK(edit_fault_fd == -1);
         edit_fault_fd = fd;
         CHECK(mapped_file_erase(0, 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(erased == MAPPED_FILE_PARTIAL_WRITE && edit_fault_fd == -1);
     mapped_file_status after_erase = MAPPED_FILE_OK;
     MAPPED_FILE_READ(path, data, size, 0, after_erase) {
@@ -227,28 +347,13 @@ static void check_in_edit_faults(const char *path)
     } ON_ERROR {}
     CHECK(after_erase == MAPPED_FILE_OK);
 
-    for (unsigned after = 0; after < 2; ++after) {
-        CHECK(ftruncate(fd, (off_t)(3 * page)) == 0);
-        // Observe the new length so the atomic scope starts with a fresh map.
-        mapped_file_status stale = MAPPED_FILE_OK;
-        MAPPED_FILE_READ(path, data, size, 0, stale) {} ON_ERROR {}
-        CHECK(stale == MAPPED_FILE_CHANGED);
-        fault_after_store_marker = after != 0;
-        edit_fault_fd = fd;
-        mapped_file_status patched = mapped_file_atomic_overwrite(path, 2 * page, "ABCD", 4);
-        CHECK(patched == (after ? MAPPED_FILE_WRITE_UNCONFIRMED : MAPPED_FILE_FAULT));
-        CHECK(edit_fault_fd == -1);
-        mapped_file_status recovered = MAPPED_FILE_OK;
-        MAPPED_FILE_READ(path, data, size, 0, recovered) {
-            CHECK(size == page && data[0] == 0);
-        } ON_ERROR {}
-        CHECK(recovered == MAPPED_FILE_OK);
-    }
+    check_atomic_faults(path, fd, page, 4);
+    if (__atomic_always_lock_free(8, nullptr)) check_atomic_faults(path, fd, page, 8);
 
     mapped_file_status reused = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, reused) {
         CHECK(mapped_file_overwrite(0, "R", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(reused == MAPPED_FILE_OK);
     char byte;
     CHECK(pread(fd, &byte, 1, 0) == 1 && byte == 'R');
@@ -302,13 +407,13 @@ static void check_flush_ranges(const char *path)
     mapped_file_status empty = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, empty) {
         CHECK(mapped_file_overwrite(0, nullptr, 0) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(empty == MAPPED_FILE_OK && observed_flush.view_count == 0 && observed_flush.sync_count == 0);
 
     mapped_file_status single_page = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, single_page) {
         CHECK(mapped_file_overwrite(2 * page + 1, "A", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(single_page == MAPPED_FILE_OK && observed_flush.view_count == 1 && observed_flush.sync_count == 1);
     expect_view(0, 2 * page, page);
 
@@ -319,7 +424,7 @@ static void check_flush_ranges(const char *path)
         CHECK(mapped_file_overwrite(2 * page + 1, "C", 1) == MAPPED_FILE_OK);
         CHECK(mapped_file_overwrite(3 * page - 1, "DE", 2) == MAPPED_FILE_OK);
         CHECK(mapped_file_overwrite(size - 1, "F", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(scattered == MAPPED_FILE_OK && observed_flush.view_count == 2 && observed_flush.sync_count == 1);
     expect_view(0, 2 * page, 3 * page);
     expect_view(1, 10 * page, 13);
@@ -328,7 +433,7 @@ static void check_flush_ranges(const char *path)
     mapped_file_status crossing = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, crossing) {
         CHECK(mapped_file_overwrite(page - 1, "GH", 2) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(crossing == MAPPED_FILE_OK && observed_flush.view_count == 1 && observed_flush.sync_count == 1);
     expect_view(0, 0, 2 * page);
 
@@ -343,7 +448,7 @@ static void check_flush_ranges(const char *path)
         CHECK(mapped_file_insert(size, "J", 1) == MAPPED_FILE_OK);
         CHECK(mapped_file_erase(size - 1, 1) == MAPPED_FILE_OK);
         CHECK(mapped_file_overwrite(page, "K", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(resizes == 0);
     CHECK(resized == MAPPED_FILE_OK && observed_flush.view_count == 2 && observed_flush.sync_count == 1);
     expect_view(0, page, page);
@@ -354,7 +459,7 @@ static void check_flush_ranges(const char *path)
     MAPPED_FILE_WRITE(path, fragmented) {
         for (size_t at = 0; at < 10 * page; at += 2 * page)
             CHECK(mapped_file_overwrite(at, "L", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(fragmented == MAPPED_FILE_OK && observed_flush.view_count == 1 && observed_flush.sync_count == 1);
     expect_view(0, 0, size);
 
@@ -364,7 +469,7 @@ static void check_flush_ranges(const char *path)
     mapped_file_status backed = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, backed, backup) {
         CHECK(mapped_file_overwrite(page + 1, "M", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(backed == MAPPED_FILE_OK && observed_flush.view_count == 2 && observed_flush.sync_count == 2);
     expect_view(0, 0, size);
     expect_view(1, page, page);
@@ -376,7 +481,7 @@ static void check_flush_ranges(const char *path)
     MAPPED_FILE_WRITE(path, view_error) {
         CHECK(mapped_file_overwrite(page, "N", 1) == MAPPED_FILE_OK);
         CHECK(mapped_file_overwrite(3 * page, "O", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(view_error == MAPPED_FILE_PARTIAL_WRITE);
     CHECK(observed_flush.view_count == 2 && observed_flush.sync_count == 0);
     expect_view(0, page, page);
@@ -398,7 +503,7 @@ static void check_flush_ranges(const char *path)
     mapped_file_status status = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, status) {
         CHECK(mapped_file_overwrite(0, "Q", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
 
     CHECK(status == MAPPED_FILE_PARTIAL_WRITE);
     CHECK(observed_flush.sync_count == 1);
@@ -408,7 +513,7 @@ static void check_flush_ranges(const char *path)
         mapped_file_erase(1, 2);
         mapped_file_insert(size, "XY", 2);
         CHECK(resizes == 0);
-    }
+    } END_WRITE;
     CHECK(status == MAPPED_FILE_OK && resizes == 1);
     CHECK(remove(path) == 0);
 }
@@ -445,7 +550,16 @@ static void check_atomic_boundaries(const char *path)
     puts("PASS atomic writes at page boundaries and at EOF");
 }
 
-static bool stop_during_backup, fail_during_backup;
+static bool stop_during_backup, fail_during_backup, fail_dir_sync;
+#ifndef _WIN32
+static thread_local unsigned dir_syncs;
+
+uint32_t mapped_file_test_backup_dir_sync(void)
+{
+    ++dir_syncs;
+    return fail_dir_sync ? test_io_error : 0;
+}
+#endif
 
 static char reader_backup[96];
 static atomic_bool reader_started, reader_entered;
@@ -493,29 +607,90 @@ uint32_t mapped_file_test_backup_copy(void)
     return fail_during_backup ? test_io_error : 0;
 }
 
+static void check_writer_released(const char *path)
+{
+    mapped_file_status status;
+    MAPPED_FILE_WRITE(path, status) {} END_WRITE;
+    CHECK(status == MAPPED_FILE_OK);
+}
+
 static int crash_case(const char *mode, const char *path, const char *backup)
 {
     stop_during_backup = strcmp(mode, "copy") == 0;
     fail_during_backup = strcmp(mode, "copy_error") == 0;
+    fail_dir_sync = strcmp(mode, "dirsync_error") == 0;
     mapped_file_status status = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, status, backup) {
         CHECK(!fail_during_backup);
+#ifndef _WIN32
+        CHECK(dir_syncs == 1 && !fail_dir_sync);
+#endif
         if (!strcmp(mode, "ready")) _Exit(72);
         CHECK(mapped_file_overwrite(0, "B", 1) == MAPPED_FILE_OK);
         if (!strcmp(mode, "editing")) _Exit(73);
         CHECK(mapped_file_erase(1, 1) == MAPPED_FILE_OK);
-    }
-    if (fail_during_backup) {
+    } END_WRITE;
+    if (fail_during_backup || fail_dir_sync) {
 #ifdef _WIN32
         CHECK(status == MAPPED_FILE_IO_ERROR && GetLastError() == test_io_error);
 #else
         CHECK(status == MAPPED_FILE_IO_ERROR && errno == test_io_error);
 #endif
+        check_writer_released(path);
         return 0;
     }
     CHECK(status == MAPPED_FILE_OK);
     return 0;
 }
+
+static int commit_case(const char *phase, const char *path)
+{
+    mapped_file_status status;
+    MAPPED_FILE_WRITE(path, status, "saved.bin") {
+        CHECK(mapped_file_insert(2, "X", 1) == MAPPED_FILE_OK);
+        CHECK(mapped_file_insert(5, "Y", 1) == MAPPED_FILE_OK);
+        commit_stop = phase;
+    } END_WRITE;
+    return 1;  // The parent must have killed us during END_WRITE.
+}
+
+static int reuse_file(const char *path)
+{
+    mapped_file_status status;
+    MAPPED_FILE_WRITE(path, status) {
+        CHECK(mapped_file_overwrite(0, "!", 1) == MAPPED_FILE_OK);
+    } END_WRITE;
+    CHECK(status == MAPPED_FILE_OK);
+    return 0;
+}
+
+#if defined(__linux__) || defined(_WIN32)
+static int full_disk_case(const char *path, bool grow)
+{
+    static const char insert[256 * 1024] = {};
+    bool entered = false;
+    mapped_file_status status;
+    MAPPED_FILE_WRITE(path, status, "saved.bin") {
+        entered = true;
+        CHECK(grow && mapped_file_insert(0, insert, sizeof insert) == MAPPED_FILE_OK);
+    } END_WRITE;
+    CHECK(entered == grow);
+#ifdef _WIN32
+    // NTFS can reject the resize itself before any mapped byte changes.
+    if (status == MAPPED_FILE_IO_ERROR) {
+        DWORD error = GetLastError();
+        CHECK(error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL);
+        check_writer_released(path);
+        puts("unchanged");
+        return 0;
+    }
+#endif
+    CHECK(status == (grow ? MAPPED_FILE_PARTIAL_WRITE : MAPPED_FILE_IO_ERROR));
+    check_writer_released(path);
+    puts(grow ? "partial" : "unchanged");
+    return 0;
+}
+#endif
 
 static void check_backup(const char *path)
 {
@@ -526,16 +701,16 @@ static void check_backup(const char *path)
         check_bytes(backup, "abcdefghijkl");
         CHECK(mapped_file_overwrite(0, "B", 1) == MAPPED_FILE_OK);
         CHECK(mapped_file_erase(20, 1) == MAPPED_FILE_INVALID_ARGUMENT);
-    }
+    } END_WRITE;
     CHECK(saved == MAPPED_FILE_INVALID_ARGUMENT);
     check_bytes(backup, "abcdefghijkl");
     check_bytes(path, "abcdefghijkl");
     mapped_file_status exists = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE(path, exists, backup) { abort(); }
+    MAPPED_FILE_WRITE(path, exists, backup) { abort(); } END_WRITE;
     CHECK(exists == MAPPED_FILE_IO_ERROR);
     check_bytes(backup, "abcdefghijkl");
     mapped_file_status alias = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE(path, alias, path) { abort(); }
+    MAPPED_FILE_WRITE(path, alias, path) { abort(); } END_WRITE;
     CHECK(alias == MAPPED_FILE_IO_ERROR);
     CHECK(remove(backup) == 0);
 #ifndef _WIN32
@@ -544,7 +719,7 @@ static void check_backup(const char *path)
     mapped_file_status empty = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, empty) {
         CHECK(mapped_file_erase(0, 12) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
 #ifndef _WIN32
     CHECK(empty == MAPPED_FILE_PARTIAL_WRITE && errno == EIO);
     fail_descriptor_sync = false;
@@ -554,7 +729,7 @@ static void check_backup(const char *path)
     mapped_file_status from_empty = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, from_empty, backup) {
         CHECK(mapped_file_insert(0, "abcdefghijkl", 12) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(from_empty == MAPPED_FILE_OK);
     FILE *f = open_test_file(backup, "rb");
     CHECK(fgetc(f) == EOF && !ferror(f) && fclose(f) == 0 && remove(backup) == 0);
@@ -574,7 +749,7 @@ void mapped_file_test_before_upgrade(void)
 static void *upgrade_writer(void *path)
 {
     mapped_file_status status;
-    MAPPED_FILE_WRITE(path, status) { abort(); }
+    MAPPED_FILE_WRITE(path, status) { abort(); } END_WRITE;
     if (status != MAPPED_FILE_OK) { abort(); }
     return nullptr;
 }
@@ -600,7 +775,7 @@ static void check_upgrade_cancellation(char *path)
     } ON_ERROR { abort(); }
     MAPPED_FILE_WRITE(path, status) {
         CHECK(mapped_file_overwrite(0, "B", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     if (status != MAPPED_FILE_OK) { abort(); }
     file = open_test_file(path, "rb");
     CHECK(fgetc(file) == 'B' && fgetc(file) == EOF && !ferror(file) && fclose(file) == 0);
@@ -619,6 +794,12 @@ int main(int argc, char **argv)
 #else
     unsigned long pid = (unsigned long)getpid();
 #endif
+    if (argc == 4 && !strcmp(argv[1], "--stop-commit")) return commit_case(argv[2], argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "--reuse")) return reuse_file(argv[2]);
+#if defined(__linux__) || defined(_WIN32)
+    if (argc == 3 && !strcmp(argv[1], "--full-backup")) return full_disk_case(argv[2], false);
+    if (argc == 3 && !strcmp(argv[1], "--full-grow")) return full_disk_case(argv[2], true);
+#endif
     if (argc >= 3) return crash_case(argv[1], argv[2], argc == 4 ? argv[3] : "saved.bin");
     char path[64];
     snprintf(path, sizeof path, "atomic-confirmation-%lu", pid);
@@ -628,6 +809,10 @@ int main(int argc, char **argv)
         return 0;
     }
 #endif
+    if (argc == 2 && !strcmp(argv[1], "--batch-work")) {
+        check_batch_work(path);
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--backup-reader")) {
         snprintf(reader_backup, sizeof reader_backup, "%s-copy", path);
         FILE *source = open_test_file(path, "wbx");
@@ -642,7 +827,7 @@ int main(int argc, char **argv)
             CHECK(pthread_join(reader_thread, nullptr) == 0);
 #endif
             CHECK(atomic_load(&reader_entered));
-        }
+        } END_WRITE;
         CHECK(scope_status == MAPPED_FILE_OK);
         CHECK(remove(path) == 0 && remove(reader_backup) == 0);
         return 0;
@@ -654,7 +839,7 @@ int main(int argc, char **argv)
         CHECK(signal(SIGBUS, SIG_IGN) != SIG_ERR);
         CHECK(fclose(open_test_file(path, "wbx")) == 0);
         mapped_file_status scope_status;
-        MAPPED_FILE_WRITE(path, scope_status, backup) { abort(); }
+        MAPPED_FILE_WRITE(path, scope_status, backup) { abort(); } END_WRITE;
         CHECK(scope_status == MAPPED_FILE_UNAVAILABLE);
         CHECK(access(backup, F_OK) == -1 && errno == ENOENT && remove(path) == 0);
         return 0;
@@ -703,7 +888,7 @@ int main(int argc, char **argv)
     mapped_file_status ordinary = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, ordinary) {
         CHECK(mapped_file_overwrite(0, "a", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(ordinary == MAPPED_FILE_PARTIAL_WRITE && flushes == 4);
 
     fail_flush = false;

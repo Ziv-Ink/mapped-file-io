@@ -30,7 +30,7 @@ mapped_file_status replace_first_byte(const char *path, uint8_t value)
     mapped_file_status status;
     MAPPED_FILE_WRITE(path, status) {
         mapped_file_overwrite(0, &value, 1);
-    }
+    } END_WRITE;
     if (status) {
         fprintf(stderr, "Write failed for %s (status %d)\n", path, (int)status);
     }
@@ -46,9 +46,11 @@ Read scopes coordinate within the process.
 Queue overwrites, inserts, and erases using offsets in the original file.
 The scope copies payloads when queued. Inserts at one offset keep their call
 order, erases remove original bytes, and the last overwrite of a surviving
-byte wins. On normal exit the writer applies the batch, resizing at most
-once. A top-level `break` or `continue` also commits. Check `status` after
-the scope. Recording or planning errors discard all edits. A failure after
+byte wins. At `END_WRITE;` the writer applies the batch, resizing at most
+once. A top-level `break` or `continue` also commits. On Windows, a native
+exception that unwinds out of the write body discards the queued edits and
+releases the lock. Check `status` after the scope.
+Recording or planning errors discard all edits. A failure after
 the file may have changed returns `MAPPED_FILE_PARTIAL_WRITE`.
 
 The read scope takes the path, names for its read-only byte pointer and size,
@@ -72,7 +74,10 @@ For one pre-edit backup per write scope, supply a third argument, for example
 `MAPPED_FILE_WRITE(path, status, "before.bin")`. Relative
 backup paths resolve beside the source. The library creates, flushes, and
 verifies the copy before entering the body. An existing destination causes
-entry to fail. An interruption during copying may leave an incomplete backup.
+entry to fail. POSIX also requires a successful `fsync` on the directory in
+which the backup was created, after flushing the copy and before entering
+the writer body. A directory-sync failure leaves the original untouched.
+An interruption during copying may leave an incomplete backup.
 
 Use `mapped_file_atomic_overwrite` outside a scope for a patch that fits in
 one naturally aligned 4- or 8-byte word. `MAPPED_FILE_WRITE_UNCONFIRMED`
@@ -94,7 +99,51 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-### Opt-in Windows in-page regression
+### Maintainer checks
+
+Standalone test builds compile the library, test programs, and plugin copies with
+strict warnings as errors. The C profile includes shadowing, conversions, format
+strings, casts, and compiler-specific diagnostics. clang-cl uses `/W4 /WX -Wshadow`.
+For a consumer build with `add_subdirectory`, these options stay private to standalone testing.
+
+For the address and undefined-behavior checks, use a separate build directory:
+
+```sh
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DMAPPED_FILE_IO_SANITIZER=address,undefined
+cmake --build build-asan --config Debug
+ctest --test-dir build-asan -C Debug --output-on-failure --no-tests=error
+```
+
+The default sanitizer is `none`. Select `undefined`, `address`, `thread`, `leak`,
+or `memory` to run a diagnostic separately on a toolchain with that runtime.
+MemorySanitizer requires Linux Clang and runs the plugin tests in an instrumented
+C host. Plugin tests for address, thread, or leak instrumentation require Python
+development libraries so their host loads the runtime before opening the plugins.
+On Linux the plugin leak
+check runs after the test and before Python shuts down, with Python using the
+system allocator. The native fault tests need SIGBUS available to the library.
+CTest configures this for POSIX. Use `ASAN_OPTIONS=handle_sigbus=0` when
+running an Android ASan binary directly.
+
+On Windows, use an x64 Visual Studio developer shell with clang-cl. Both
+`address` and `undefined` exercise the full suite, including the optional VHD test.
+The Linux GCC and Clang ThreadSanitizer jobs include `in_edit_faults`, which
+truncates a mapped file during an edit and checks recovery before and after
+the atomic store marker. To reproduce a sanitizer finding
+independently of compiler diagnostics, configure with
+`-DMAPPED_FILE_IO_STRICT_WARNINGS=OFF`.
+
+### Storage failure tests
+
+The standard `commit_interruption` test kills a writer during `END_WRITE`
+after growth, between two moves, and immediately before flushing. It checks
+the interrupted original and the complete backup, then starts a fresh writer.
+
+On Linux, `-DMAPPED_FILE_IO_TEST_FULL_DISK=ON` enables `full_disk`. It requires
+Bubblewrap with permission to create a private mount. The test fills an isolated
+8 MiB tmpfs during backup creation and during a growing insert.
+
+### Opt-in Windows VHD tests
 
 Run from an elevated x64 Visual Studio developer prompt with clang-cl, Ninja,
 Python, PowerShell, and an NTFS temporary directory.
@@ -105,7 +154,9 @@ cmake --build build-vhd
 ctest --test-dir build-vhd -L vhd -V --no-tests=error
 ```
 
-The test creates a disposable 64 MiB VHD, detaches and reattaches it while a
-read holds the old view, and observes a native in-page error at the accessed
-address. It checks that one retry reads the original byte and the same process
-can write and read the file again. The fixture removes the VHD after the run.
+Each test creates a disposable 64 MiB NTFS VHD. The in-page test detaches and
+reattaches it while a read holds the old view, then checks that a retry reads
+the original byte and the same process can write and read again.
+`windows_full_disk` fills the volume and checks the original and backup after
+failed backup creation and an oversized insert. The fixture removes the VHD
+after each test.

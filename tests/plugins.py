@@ -106,3 +106,10 @@ def check(mode, libs, directory):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         check(sys.argv[1], sys.argv[2:], Path(directory))
+    if os.getenv("MAPPED_FILE_IO_CHECK_PLUGIN_LEAKS"):
+        # Check while the Python host is alive. Its shutdown allocations would
+        # otherwise be reported alongside leaks from the plugin operations.
+        check_leaks = ctypes.CDLL(None).__lsan_do_leak_check
+        check_leaks.argtypes = []
+        check_leaks.restype = None
+        check_leaks()

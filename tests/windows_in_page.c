@@ -61,7 +61,7 @@ static int exercise(HANDLE disk, const wchar_t *wide_path, const char *path)
     mapped_file_status write_status = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE(path, write_status) {
         mapped_file_overwrite(offset, "B", 1);
-    }
+    } END_WRITE;
     byte = -1;
     mapped_file_status verify_status = MAPPED_FILE_OK;
     MAPPED_FILE_READ(path, data, size, 0, verify_status) {
@@ -86,7 +86,8 @@ int wmain(int argc, wchar_t **argv)
         fprintf(stderr, "Opening the test VHD failed (%lu)\n", error);
         return 1;
     }
-    void *observer = AddVectoredExceptionHandler(1, observe);
+    // Let runtime handlers service their own faults before this test observer.
+    void *observer = AddVectoredExceptionHandler(0, observe);
     int result = observer ? exercise(disk, argv[2], path) : 1;
     if (observer) RemoveVectoredExceptionHandler(observer);
     CloseHandle(disk);

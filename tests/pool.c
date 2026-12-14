@@ -82,7 +82,7 @@ static void checkpoint_capacity(void)
         CHECK(close(ready[i]) == 0 && close(release[i]) == 0 && close(finish[i]) == 0);
     }
     mapped_file_status scope_status;
-    MAPPED_FILE_WRITE("slots", scope_status) {}
+    MAPPED_FILE_WRITE("slots", scope_status) {} END_WRITE;
     CHECK(scope_status == MAPPED_FILE_OK);
     CHECK(unlink("slots") == 0);
 }
@@ -108,7 +108,7 @@ static void *worker(void *arg)
     atomic_store(&j->started, true);
     if (j->write) {
         mapped_file_status f = MAPPED_FILE_OK;
-        MAPPED_FILE_WRITE(j->path, f) { hold(j); mapped_file_overwrite(0, &j->value, 1); }
+        MAPPED_FILE_WRITE(j->path, f) { hold(j); mapped_file_overwrite(0, &j->value, 1); } END_WRITE;
         CHECK(f == j->expected);
     } else {
         mapped_file_status f = MAPPED_FILE_OK;
@@ -155,7 +155,7 @@ static void backup_admission(void)
         start(&writer);
         expect_blocked(&writer);
         CHECK(mapped_file_overwrite(0, "x", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(backed == MAPPED_FILE_OK);
     entered(&writer);
     finish(&writer);
@@ -167,7 +167,7 @@ static void backup_admission(void)
         ++attempts;
         CHECK(truncate("backed", 0) == 0);
         CHECK(mapped_file_overwrite(0, "Z", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(retried == MAPPED_FILE_CHANGED && attempts == 1);
     mapped_file_status intact = MAPPED_FILE_OK;
     MAPPED_FILE_READ("other-copy", data, size, 0, intact) { CHECK(size == page && data[0] == 'x'); } ON_ERROR {}
@@ -199,7 +199,7 @@ static void *race_backup(void *arg)
         // Keep the winning write scope open until the loser returns.
         while (!atomic_load(&gate->declined)) sched_yield();
         CHECK(mapped_file_overwrite(0, &racer->replacement, 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     racer->error = errno;
     racer->status = status;
     if (status != MAPPED_FILE_OK) atomic_store(&gate->declined, true);
@@ -310,7 +310,7 @@ static void queued_writer_failure(void)
 static void finish_write(void)
 {
     mapped_file_status f = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE("edit", f) { mapped_file_overwrite(0, (uint8_t[]){7}, 1); break; }
+    MAPPED_FILE_WRITE("edit", f) { mapped_file_overwrite(0, (uint8_t[]){7}, 1); break; } END_WRITE;
     CHECK(f == MAPPED_FILE_OK);
 }
 
@@ -322,7 +322,7 @@ static void scope_and_faults(void)
     MAPPED_FILE_READ("edit", data, size, 0, outer) {
         CHECK(data[0] == 7);
         mapped_file_status inner = MAPPED_FILE_OK;
-        MAPPED_FILE_WRITE("different-missing-file", inner) { abort(); }
+        MAPPED_FILE_WRITE("different-missing-file", inner) { abort(); } END_WRITE;
         CHECK(inner == MAPPED_FILE_NESTED);
     } ON_ERROR {}
     CHECK(outer == MAPPED_FILE_OK);
@@ -350,7 +350,7 @@ static void scope_and_faults(void)
     MAPPED_FILE_WRITE("edit", bad_write) {
         CHECK(truncate("edit", 0) == 0);
         mapped_file_overwrite(0, (uint8_t[]){1}, 1);
-    }
+    } END_WRITE;
     CHECK(bad_write == MAPPED_FILE_CHANGED);
     mapped_file_status empty = MAPPED_FILE_OK;
     MAPPED_FILE_READ("edit", data, size, 0, empty) { CHECK(size == 0 && data == nullptr); } ON_ERROR {}
@@ -393,7 +393,7 @@ static void retry_faults(void)
     MAPPED_FILE_WRITE("budget", clean) {
         ++attempts;
         CHECK(mapped_file_insert(0, "X", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(clean == MAPPED_FILE_OK && attempts == 1);
 
     make_file("dirty", 2 * page);
@@ -404,7 +404,7 @@ static void retry_faults(void)
         CHECK(mapped_file_insert(0, "A", 1) == MAPPED_FILE_OK);
         CHECK(truncate("dirty", (off_t)page) == 0);
         CHECK(mapped_file_overwrite(page, "B", 1) == MAPPED_FILE_OK);
-    }
+    } END_WRITE;
     CHECK(modified == MAPPED_FILE_CHANGED && attempts == 1);
     mapped_file_status check = MAPPED_FILE_OK;
     MAPPED_FILE_READ("dirty", data, size, 0, check) { CHECK(size == page && data[0] == 0); } ON_ERROR {}
@@ -414,7 +414,7 @@ static void retry_faults(void)
     MAPPED_FILE_WRITE("dirty", invalid) {
         ++attempts;
         CHECK(mapped_file_erase(page, 1) == MAPPED_FILE_INVALID_ARGUMENT);
-    }
+    } END_WRITE;
     CHECK(invalid == MAPPED_FILE_INVALID_ARGUMENT && attempts == 1);
     CHECK(unlink("dirty") == 0 && unlink("budget") == 0);
 }
@@ -436,24 +436,24 @@ static void validation(void)
     CHECK(baseline == MAPPED_FILE_OK);
     set_time("checked", 1600000001);
     mapped_file_status upgrade = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE("checked", upgrade) {}
+    MAPPED_FILE_WRITE("checked", upgrade) {} END_WRITE;
     CHECK(upgrade == MAPPED_FILE_OK); // cached read-only entry
     mapped_file_status warm = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE("checked", warm) { mapped_file_overwrite(0, (uint8_t[]){42}, 1); }
+    MAPPED_FILE_WRITE("checked", warm) { mapped_file_overwrite(0, (uint8_t[]){42}, 1); } END_WRITE;
     CHECK(warm == MAPPED_FILE_OK);
     mapped_file_status own = MAPPED_FILE_OK;
     MAPPED_FILE_READ("checked", data, size, 0, own) { CHECK(data[0] == 42); } ON_ERROR {}
     CHECK(own == MAPPED_FILE_OK);
     set_time("checked", 1600000002);
     mapped_file_status stale = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE("checked", stale) {}
+    MAPPED_FILE_WRITE("checked", stale) {} END_WRITE;
     CHECK(stale == MAPPED_FILE_OK); // refreshed under the OS lock
     make_file("replacement", page);
     mapped_file_status replaced = MAPPED_FILE_OK;
     MAPPED_FILE_WRITE("checked", replaced) {
         mapped_file_overwrite(0, (uint8_t[]){7}, 1);
         CHECK(rename("replacement", "checked") == 0);
-    }
+    } END_WRITE;
     CHECK(replaced == MAPPED_FILE_CHANGED);
     mapped_file_status resize = MAPPED_FILE_OK;
     MAPPED_FILE_READ("checked", data, size, 0, resize) {
@@ -473,7 +473,7 @@ static void validation(void)
     CHECK(primed == MAPPED_FILE_OK);
     make_file("new-file", 16);
     CHECK(rename("new-file", "cached") == 0);
-    size_t observed = 0;
+    volatile size_t observed = 0;
     mapped_file_status old = MAPPED_FILE_OK;
     MAPPED_FILE_READ("cached", data, size, 0, old) { observed = size; } ON_ERROR {}
     CHECK(old == MAPPED_FILE_CHANGED && observed == 8);
@@ -493,7 +493,7 @@ static void edits(void)
         CHECK(mapped_file_erase(1, 1) == MAPPED_FILE_OK);
 
         CHECK(mapped_file_atomic_overwrite("ops", 0, "x", 1) == MAPPED_FILE_NESTED);
-    }
+    } END_WRITE;
     CHECK(first == MAPPED_FILE_OK);
     mapped_file_status readback = MAPPED_FILE_OK;
     MAPPED_FILE_READ("ops", data, size, 0, readback) {
@@ -512,7 +512,7 @@ static void edits(void)
         mapped_file_insert(5, "!", 1);
         CHECK(mapped_file_erase(4, SIZE_MAX) == MAPPED_FILE_INVALID_ARGUMENT);
         CHECK(mapped_file_insert(0, "oops", 4) == MAPPED_FILE_INVALID_ARGUMENT);
-    }
+    } END_WRITE;
     CHECK(partial == MAPPED_FILE_INVALID_ARGUMENT);
     mapped_file_status updated = MAPPED_FILE_OK;
     MAPPED_FILE_READ(alias, data, size, 0, updated) { CHECK(size == 5 && memcmp(data, "a12cd", 5) == 0); } ON_ERROR {}
@@ -521,7 +521,7 @@ static void edits(void)
     MAPPED_FILE_WRITE("ops", reset) {
         mapped_file_erase(0, 5);
         mapped_file_insert(0, "abcdefghijklm", 13);
-    }
+    } END_WRITE;
     CHECK(reset == MAPPED_FILE_OK);
     CHECK(mapped_file_atomic_overwrite("ops", 0, "ABCD", 4) == MAPPED_FILE_OK);
     CHECK(mapped_file_atomic_overwrite("ops", 2, "WXYZ", 4) == MAPPED_FILE_OK);
@@ -535,7 +535,7 @@ static void edits(void)
     } ON_ERROR {}
     CHECK(atomic_result == MAPPED_FILE_OK);
     mapped_file_status empty = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE("ops", empty) { mapped_file_erase(0, 13); }
+    MAPPED_FILE_WRITE("ops", empty) { mapped_file_erase(0, 13); } END_WRITE;
     CHECK(empty == MAPPED_FILE_OK);
     mapped_file_status last = MAPPED_FILE_OK;
     MAPPED_FILE_READ(alias, data, size, 0, last) { CHECK(size == 0 && data == nullptr); } ON_ERROR {}
@@ -544,21 +544,24 @@ static void edits(void)
     CHECK(unlink("ops") == 0);
 }
 
+static void check_cached_byte(const char *key)
+{
+    mapped_file_status status;
+    MAPPED_FILE_READ(key, data, size, 0, status) { CHECK(size == 1); } ON_ERROR {}
+    CHECK(status == MAPPED_FILE_OK);
+}
+
 static void eviction(void)
 {
     char key[24];
     for (int i = 0; i < 32; ++i) {
         snprintf(key, sizeof key, "cache-%d", i);
         make_file(key, 1);
-        mapped_file_status f = MAPPED_FILE_OK;
-        MAPPED_FILE_READ(key, data, size, 0, f) { CHECK(size == 1); } ON_ERROR {}
-        CHECK(f == MAPPED_FILE_OK);
+        check_cached_byte(key);
     }
     for (int i = 0; i < 32; ++i) {
         snprintf(key, sizeof key, "cache-%d", i);
-        mapped_file_status f = MAPPED_FILE_OK;
-        MAPPED_FILE_READ(key, data, size, 0, f) { CHECK(size == 1); } ON_ERROR {}
-        CHECK(f == MAPPED_FILE_OK);
+        check_cached_byte(key);
     }
     make_file("extra", 1);
     mapped_file_status extra = MAPPED_FILE_OK;
