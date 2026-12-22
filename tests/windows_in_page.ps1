@@ -37,13 +37,16 @@ try {
     $path = Join-Path $mount 'sample.bin'
     $bytes = New-Object byte[] (8MB)
     $bytes[4MB] = 65
-    [IO.File]::WriteAllBytes($path, $bytes)
-    # Start with a cold view so the target page needs backing I/O.
-    $null = Dismount-DiskImage -ImagePath $image
-    $null = Mount-DiskImage -ImagePath $image -NoDriveLetter
-    & $Probe $image $path
-    if ($LASTEXITCODE) { throw "Paging probe failed with exit code $LASTEXITCODE" }
-    if ([IO.File]::ReadAllBytes($path)[4MB] -ne 66) { throw 'Independent readback failed' }
+    foreach ($role in 'caller', 'worker') {
+        [IO.File]::WriteAllBytes($path, $bytes)
+        # Start with a cold view so the target page needs backing I/O.
+        $null = Dismount-DiskImage -ImagePath $image
+        $null = Mount-DiskImage -ImagePath $image -NoDriveLetter
+        & $Probe $image $path $role
+        if ($LASTEXITCODE) { throw "Paging probe failed with exit code $LASTEXITCODE" }
+        if ([IO.File]::ReadAllBytes($path)[4MB] -ne 66) { throw 'Independent readback failed' }
+        Write-Output "PASS native in-page fault on $role"
+    }
 } finally {
     if (Test-Path -LiteralPath $image) {
         if ((Get-DiskImage -ImagePath $image).Attached) {

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mapped file I/O · Batch measurements</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182c3a;font:15px/1.5 system-ui}
+main{max-width:1420px;margin:auto;padding:clamp(12px,3vw,44px)}h1{letter-spacing:-.04em;margin:5px 0}
+strong{letter-spacing:.1em;color:#087563;font-size:12px}p{max-width:86ch;margin:6px 0 20px}
+form{display:flex;flex-wrap:wrap;gap:12px;margin:20px 0}label{font-size:12px;color:#445567}
+select{display:block;font:inherit;font-size:14px;border:1px solid #c5d0d8;padding:7px;background:white;border-radius:5px;color:#182c3a}
+section{overflow:auto;max-height:62vh;border:1px solid #d9e0e6;border-radius:8px;background:white}
+table{white-space:nowrap;border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:13px}
+td,th{padding:9px;text-align:right;border-bottom:1px solid #e8edf1}th{position:sticky;top:0;background:#193747;color:white}
+td:nth-child(-n+2),th:nth-child(-n+2){text-align:left}tr:hover{background:#f3f7fb}
+.win{color:#046b59;background:#e2f7ed}.loss{color:#963605;background:#fff0e4}footer{font-size:13px;margin:14px 0;color:#475964}
+</style>
+<main><strong>MAPPED FILE I/O &nbsp; / &nbsp; WARM CACHE</strong>
+<h1>Batch timings across platforms</h1>
+<p>Times are medians in microseconds per request. A ratio above 1× favors mapped I/O. Each ratio is the median of paired rounds. Wins count rounds where the mapped batch finished first.</p>
+<form></form><p id="count"></p>
+<section><table><thead><tr><th>Platform</th><th>Workload</th><th>Records</th><th>Threads</th><th>Handle</th><th>Batch</th><th>stdio µs</th><th>Mapped µs</th><th>Ratio</th><th>Wins</th><th>Submit µs</th><th>Plan µs</th><th>stdio flush µs</th><th>Mapped flush µs</th></tr></thead><tbody></tbody></table></section>
+<footer>Private and shared refer to the Nomad. Stdio uses one thread. Dual stdio updates two files independently and applies to writes only. Outside flush excludes explicit synchronization. A mixed record submits two edits. Large is one 20 MiB overwrite. Reuse keeps batch capacity across requests. The handle choice is independent.</footer>
+</main>
+<script>
+const data=/*DATA*/;
+const make=(tag,parent)=>parent.appendChild(document.createElement(tag));
+const form=document.querySelector('form'), choices={};
+function menu(key,title,items,initial){
+ const label=make('label',form);label.textContent=title;
+ const select=choices[key]=make('select',label);
+ for(const item of items){const o=make('option',select);o.textContent=item.replaceAll('_',' ');o.value=item}
+ select.value=initial;select.onchange=render;
+}
+for(const [key,title] of Object.entries({platform:"Platform",pattern:"Workload",records:"Records",threads:"Participants",session:"Handle",method:"Mapped batch"})){
+ const items=[...new Set(data.map(d=>String(d[key])))].filter(x=>!x.startsWith('stdio'));
+ menu(key,title,['All',...items],({method:"reserve_reuse",session:"keep",threads:"1"})[key]||"All");
+}
+menu('base','Baseline',['stdio','stdio_dual'],'stdio');
+menu('phase','Time',['total','outside_flush'],'total');
+const id=(d,m)=>[d.platform,d.pattern,d.records,d.threads,d.session,m].join('/');
+const lookup=new Map(data.map(d=>[id(d,d.method),d]));
+const time=n=>n.toLocaleString('en-US',{maximumFractionDigits:3});
+function render(){
+ const tbody=document.querySelector('tbody');tbody.replaceChildren();
+ const base=choices.base.value, phase=choices.phase.value==='total'?'total':'other';
+ for(const d of data){
+  if(d.method.startsWith('stdio')||Object.entries(choices).some(([k,s])=> k in d && s.value!=='All' && String(d[k])!==s.value))continue;
+  const b=lookup.get(id(d,base));if(!b)continue;
+  const tr=tbody.insertRow(),key=base+'_'+phase,ratio=d[key+'_ratio'];
+  [d.platform,d.pattern,d.records,d.threads,d.session,d.method,time(b[phase+'_us']),time(d[phase+'_us']),ratio.toFixed(3)+'×',d[key+'_wins']+'/'+d.rounds,time(d.submit_us),time(d.plan_us),time(b.flush_us),time(d.flush_us)].forEach((v,i)=>{
+   const cell=tr.insertCell();cell.textContent=v;if(i===8&&ratio!==1)cell.className=ratio>1?'win':'loss';
+  });
+ }
+ document.querySelector('#count').textContent=tbody.rows.length?tbody.rows.length+' comparisons':'No matching comparisons. Try a different baseline or workload.';
+}
+render();
+</script></html>

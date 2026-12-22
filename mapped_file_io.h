@@ -1,257 +1,230 @@
-#ifndef MAPPED_FILE_SCOPE_IO_H
-#define MAPPED_FILE_SCOPE_IO_H
+#ifndef MAPPED_FILE_IO_H
+#define MAPPED_FILE_IO_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <assert.h>
+#include <stdbool.h>
+#include <stdalign.h>
+#endif
 
-// For IO_ERROR, read errno (POSIX) or GetLastError() (Windows) immediately.
-// PARTIAL_WRITE and WRITE_UNCONFIRMED also preserve a native error when an OS call failed.
-// Zero means success. Any nonzero status indicates an error.
 typedef enum {
-    // The operation completed successfully.
     MAPPED_FILE_OK = 0,
-    // A file or system operation failed.
     MAPPED_FILE_IO_ERROR,
-    // A guarded access to the mapping faulted.
     MAPPED_FILE_FAULT,
-    // This thread already holds a scope, even if it is for another file.
     MAPPED_FILE_NESTED,
-    // The dispatcher, fault guard, or required write scope was unavailable.
-    MAPPED_FILE_UNAVAILABLE,
-    // Validation detected a change in file identity, size, or modification time.
     MAPPED_FILE_CHANGED,
-    // An argument or byte range is invalid.
     MAPPED_FILE_INVALID_ARGUMENT,
-    // The platform lacks a supported atomic store width for this patch.
     MAPPED_FILE_UNSUPPORTED,
-    // The atomic store may have happened, but its completion is unconfirmed.
+    // Source mutation or its confirmation is uncertain. Inspect before refresh.
     MAPPED_FILE_WRITE_UNCONFIRMED,
-    // An ordinary write failed after an edit may have changed the original.
-    MAPPED_FILE_PARTIAL_WRITE
+    // Some intended source work completed and some remains. Inspect before refresh.
+    MAPPED_FILE_PARTIAL_WRITE,
+    MAPPED_FILE_REPLACED,
+    MAPPED_FILE_INVALID_STATE,
+    MAPPED_FILE_OUT_OF_MEMORY,
+    MAPPED_FILE_BACKUP_FAILED,
+    MAPPED_FILE_GUARD_FAILED,
+    // Close could not verify, remove or release the backup. Check the backup path.
+    MAPPED_FILE_BACKUP_CLEANUP_FAILED,
+    // Source write confirmed. A mapping, data lock or signal guard could not
+    // be released. Never replay the write. Refresh if the object requires it.
+    MAPPED_FILE_WRITE_COMMITTED_GUARD_FAILED
 } mapped_file_status;
 
-// The read error hook runs after release on every failed attempt, including entry failure.
-// Success skips it. Falling through retries eligible faults within the budget.
-// The output is assigned after each completed attempt, before any error hook.
-// On fallthrough from the hook, its enclosing scope restores its own status.
-//
-// Arguments and mapped bytes
-// MAPPED_FILE_READ(path, bytes_name, size_name, max_retries, status)
-// READ declares a const byte pointer and a size. An empty file gives nullptr and zero.
-// Keep the path valid for all attempts.
-//
-// MAPPED_FILE_WRITE(path, status[, backup_path]) acquires an exclusive whole-file
-// OS lock, queues edits, and commits at END_WRITE. Check status afterward.
-// A Windows exception escaping the body abandons the queue and releases the lock.
-// A top-level break or continue also commits. Do not return or goto out of the body.
-// There is no write retry. POSIX file locks coordinate cooperating processes.
-//
-// Validation and scope exit
-// Each attempt opens the path with the requested access before using a mapping.
-// A path known to have been replaced reports CHANGED before the body. Exit checks
-// file identity and size. Reads also check modification time. Modified writes
-// flush before validation and release. Publish tentative results only after
-// successful exit. Use braces around an enclosing conditional.
-// Inside READ, EXIT(error) exits the guarded body. RETRY(error) also requests a fresh attempt if safe.
-// Both take a non-OK status and run ON_ERROR after finalization. At the top
-// level of the body, break finishes normally. Do not return or goto out of the
-// body. On Windows, invoke EXIT and RETRY outside any additional SEH __try
-// inside the body. Inspect status or jump to caller cleanup after the scope.
-//
-// Faults and retries
-// A nonnegative max_retries (zero disables retries) allows that many immediate retries
-// after a replay-safe mapped-page fault or explicit retry request. Reset or overwrite tentative output on each attempt.
-// Own buffers and locks outside the body. A fault skips intervening frames,
-// so the body and its helpers must allow recovery without local cleanup.
-// Do not longjmp out. On POSIX, automatic locals changed after sigsetjmp need
-// volatile if read after a fault, EXIT, or RETRY before reassignment.
-//
-// Write backups
-// A backup path creates a flushed pre-edit copy before body entry. Relative
-// paths resolve beside the source. On POSIX, entry also requires a successful
-// fsync of the backup's parent directory. Existing backups are never overwritten.
-// A null path skips the backup. Interrupted or failed copies may leave an
-// incomplete backup. Coordinate external writers to both files.
-//
-// Concurrency and process lifetime
-// Each file identity admits multiple readers or one writer within the process.
-// Queued writers block new readers. Scopes cannot nest on one thread. POSIX
-// has 128 checkpoint slots. Entry waits when all are armed. Both normal
-// release and fault recovery return the slot for use by another thread.
-// Embedded copies share one process-lifetime owner. First use must be outside
-// loader callbacks. In a multithreaded POSIX fork child, use only after exec.
+typedef struct mapped_file mapped_file;
 
-// Write edits
-// All offsets refer to the original file. Payload bytes are copied at enqueue.
-// Inserts at the same offset keep their call order. Erases remove original bytes
-// only. Later overwrites win on surviving original bytes. Queue or planning
-// errors discard the batch. A failure after mutation can leave a partial write.
-// Replace count existing bytes starting at offset, preserving the file size.
-mapped_file_status mapped_file_overwrite(size_t offset, const void *source, size_t count);
-// Insert count bytes before offset, shifting the tail. offset == size appends.
-mapped_file_status mapped_file_insert(size_t offset, const void *source, size_t count);
-// Remove count existing bytes starting at offset, shifting the tail down.
-mapped_file_status mapped_file_erase(size_t offset, size_t count);
-// Standalone operation outside any scope. A nonempty patch requires count
-// readable bytes at source and must fit within one naturally aligned 4- or
-// 8-byte word wholly inside the file. Coordinate all writers to that word:
-// the store can overwrite a concurrent external change to neighboring bytes.
-// Use separate synchronization to publish unrelated shared data.
-// OK confirms the word store, synchronous flush, and final identity and size
-// checks. WRITE_UNCONFIRMED means the store may have happened. Every other
-// failure precedes the store. A zero count skips file access.
-mapped_file_status mapped_file_atomic_overwrite(const char *path, uint64_t offset,
-                                               const void *source, size_t count);
-
-// Private scope plumbing. The immutable lease is safe across siglongjmp.
-// Mutable recovery and edit state belong to the owner's calling thread.
+// Initialize with {0} for automatic release or {.reuse = true} to retain
+// capacity across executions. These owning objects cannot be copied.
+struct mapped_batch_arena;
 typedef struct {
-    const char *path;
-    size_t remaining;
-} mapped_file_detail_args;
-
-typedef enum {
-    mapped_file_detail_attempt,
-    mapped_file_detail_report,
-    mapped_file_detail_finished
-} mapped_file_detail_phase;
+    struct mapped_batch_arena *private_arena;
+    mapped_file_status private_status;
+    bool reuse;
+} mapped_read_batch;
 
 typedef struct {
-    mapped_file_detail_args args;
-    mapped_file_status status;
-    uint32_t native_error;
-    mapped_file_status *output;
-    mapped_file_detail_phase phase;
-    bool retry;
-} mapped_file_detail_scope;
+    struct mapped_batch_arena *private_arena;
+    mapped_file_status private_status;
+    bool reuse;
+} mapped_edit_batch;
 
-typedef struct {
-    const void *owner;
-    const uint8_t *bytes;
-    size_t length;
-    mapped_file_detail_scope *scope;
-} mapped_file_detail_lease;
+// Configure each POSIX copy before execution. All cooperating copies must
+// use the same absolute path in a stable private directory. Reserve the
+// path and inode for the executor until every cooperating copy shuts down.
+// Use single-instance mode only when this is the sole copy in the process.
+// Windows uses native SEH and accepts either mode without configuration.
+// A mode or path change requires shutdown. Do not enter from loader
+// callbacks. After fork, exec before using the library.
+mapped_file_status mapped_file_executor_set_lock_path(const char *path);
+mapped_file_status mapped_file_executor_set_single_instance(void);
+// Quiesce callers first. Join idle workers and reset executor configuration.
+// Call before unloading an image with live workers.
+mapped_file_status mapped_file_executor_shutdown(void);
 
-mapped_file_detail_lease mapped_file_detail_begin(mapped_file_detail_scope *);
-typedef struct {
-    const void *owner;
-    mapped_file_status *output;
-} mapped_file_detail_writer;
-mapped_file_detail_writer mapped_file_detail_write_begin(const char *, mapped_file_status *, const char *);
-void mapped_file_detail_commit(mapped_file_detail_writer *);
-void mapped_file_detail_abandon(mapped_file_detail_writer *);
-// The write body is a single-iteration loop so break and continue both commit.
-#if defined(_WIN32)
-#define MAPPED_FILE_DETAIL_WRITE_CLEANUP
-#define MAPPED_FILE_DETAIL_WRITE_TRY __try {
-#define MAPPED_FILE_DETAIL_WRITE_FINALLY } __finally { mapped_file_detail_abandon(&mfio_writer); }
-#else
-#define MAPPED_FILE_DETAIL_WRITE_CLEANUP __attribute__((cleanup(mapped_file_detail_abandon)))
-#define MAPPED_FILE_DETAIL_WRITE_TRY
-#define MAPPED_FILE_DETAIL_WRITE_FINALLY
-#endif
-// On POSIX these values must survive a deliberate jump to the checkpoint.
-typedef struct {
-    mapped_file_status status;
-    uint32_t native_error;
-    bool retry;
-} mapped_file_detail_request;
+// Pass nullptr for a read-only handle. Nonempty edits and atomic overwrites
+// then return MAPPED_FILE_INVALID_STATE, even after refresh. For writes,
+// supply a nonempty backup path. Relative paths resolve beside the source.
+// The file owns its paths. Reads map lazily and leave the backup alone.
+mapped_file_status mapped_file_open(mapped_file **out, const char *path,
+                                    const char *backup_path);
+// Explicitly accept the current source identity and version after inspection.
+// Refresh refuses a source name that also refers to the owned backup.
+// The next nonempty edit rebuilds a healthy backup even if metadata matches.
+// A failed staging session requires closing and reopening after recovery.
+mapped_file_status mapped_file_refresh(mapped_file *file);
+// Quiesce all users before closing. A true delete_backup removes only the
+// healthy, verified backup owned by this object when the source name can
+// be verified and refers to a different file. The object is consumed
+// even on cleanup error. A failed staging session leaves its backup in place.
+mapped_file_status mapped_file_close(mapped_file *file, bool delete_backup);
 
-void mapped_file_detail_request_exit(volatile mapped_file_detail_request *, mapped_file_status, bool retry);
-// Finish the attempt and publish its status to the caller.
-void mapped_file_detail_end(mapped_file_detail_lease *, const volatile mapped_file_detail_request *);
-// Advance to the error hook, another attempt, or completion.
-void mapped_file_detail_advance(mapped_file_detail_scope *);
+// The borrowed, read-only mapping expires on return. A fault may abandon the callback
+// and its helpers immediately. Keep locks, ownership and cleanup outside
+// mapped accesses. Do not wait on other jobs, change signal masks or
+// cancellation state, exit the thread, jump out or enter the executor.
+// Reset tentative outputs on each invocation and discard them if execution
+// fails. With retries enabled, external effects must be safe to repeat.
+// Only the executor reports guard, backup and write failures.
+typedef mapped_file_status (*mapped_read_callback)(
+    const uint8_t *data, size_t size, const void *args);
 
-#if defined(_WIN32)
-#include <excpt.h>
-int mapped_file_detail_filter(const void *);
-#define MAPPED_FILE_DETAIL_TRANSFER __leave
-#define MAPPED_FILE_DETAIL_TRY __try { __try {
-#define MAPPED_FILE_DETAIL_END \
-    } __finally { \
-        if (AbnormalTermination()) { mfio_lease.scope->status = MAPPED_FILE_FAULT; } \
-        mapped_file_detail_end(&mfio_lease, &mfio_request); \
-    } } __except (mapped_file_detail_filter(GetExceptionInformation())) {}
-#else
-#include <setjmp.h>
-// SIGBUS must be unblocked. Installation requires the default disposition
-// or, on 64-bit Android, a recognized system crash handler for forwarding.
-bool mapped_file_detail_arm(const mapped_file_detail_lease *, sigjmp_buf *);
-mapped_file_status mapped_file_detail_recover(const mapped_file_detail_lease *);
-#include <pthread.h>
-void mapped_file_detail_cancel(void *);
+// Optional. Reserve additional callbacks and the sum of their argument
+// record sizes in bytes, with no padding between records. No callbacks
+// are submitted. Errors latch like submission errors.
+mapped_file_status mapped_read_batch_reserve(mapped_read_batch *batch,
+    size_t jobs, size_t arg_bytes);
 
-enum { mapped_file_detail_fault_jump = 1, mapped_file_detail_exit_jump = 2 };
-#define MAPPED_FILE_DETAIL_TRANSFER siglongjmp(mfio_env, mapped_file_detail_exit_jump)
-#define MAPPED_FILE_DETAIL_TRY \
-    pthread_cleanup_push(mapped_file_detail_cancel, &mfio_lease); \
-    sigjmp_buf mfio_env; \
-    switch (sigsetjmp(mfio_env, 0)) { \
-    case mapped_file_detail_fault_jump: \
-        mfio_lease.scope->status = mapped_file_detail_recover(&mfio_lease); \
-        break; \
-    case mapped_file_detail_exit_jump: break; \
-    default: \
-        if (!mapped_file_detail_arm(&mfio_lease, &mfio_env)) { \
-            mfio_lease.scope->status = MAPPED_FILE_UNAVAILABLE; \
-        } else {
-#define MAPPED_FILE_DETAIL_END \
-        } } pthread_cleanup_pop(0); mapped_file_detail_end(&mfio_lease, &mfio_request);
-#endif
+// Argument bytes are copied. Pointer targets remain borrowed through
+// execution. Pass nullptr and 0 for a callback without arguments.
+// The callback receives potentially unaligned bytes. For typed access,
+// use memcpy into a local object. Never cast args to a typed record pointer.
+mapped_file_status mapped_read_batch_add_raw(mapped_read_batch *batch,
+    mapped_read_callback invoke, const void *args, size_t arg_bytes);
+size_t mapped_read_batch_size(const mapped_read_batch *batch);
+void mapped_read_batch_clear(mapped_read_batch *batch);
+void mapped_read_batch_free(mapped_read_batch *batch);
 
-// Each iteration runs one phase. The attempt acquires the lease, guards the
-// body, and releases the lease. Success ends the loop. On failure the next
-// iteration runs ON_ERROR, then advances to a retry or ends the loop.
-#define MAPPED_FILE_DETAIL_JOIN_IMPL(name, line) name ## line
-#define MAPPED_FILE_DETAIL_JOIN(name, line) MAPPED_FILE_DETAIL_JOIN_IMPL(name, line)
-// A recovery hook may start another scope while the outer phase loop is alive.
-#define MAPPED_FILE_DETAIL_BEGIN(source, retries, result, scope) \
-    for (mapped_file_detail_scope scope = {.args = {(source), (retries)}, .output = &(result)}; \
-         scope.phase != mapped_file_detail_finished; mapped_file_detail_advance(&scope)) \
-        if (scope.phase == mapped_file_detail_attempt) { \
-            mapped_file_detail_lease mfio_lease = \
-                mapped_file_detail_begin(&scope); \
-            if (mfio_lease.owner) { \
-                volatile mapped_file_detail_request mfio_request = {}; \
-                MAPPED_FILE_DETAIL_TRY
+// Optional. Reserve space for additional edits and their total payload bytes.
+// Erases have no payload. Errors latch just like submission errors.
+mapped_file_status mapped_edit_batch_reserve(mapped_edit_batch *batch,
+    size_t edits, size_t payload_bytes);
 
-#define MAPPED_FILE_READ(path, bytes_name, size_name, retries, result) \
-    MAPPED_FILE_DETAIL_BEGIN(path, retries, result, MAPPED_FILE_DETAIL_JOIN(mfio_scope_, __LINE__)) \
-    [[maybe_unused]] const uint8_t *const bytes_name = mfio_lease.bytes; \
-    [[maybe_unused]] const size_t size_name = mfio_lease.length; \
-    do
+// Edit offsets refer to the original file. Inserts keep submission order.
+// Erases affect original bytes only. Later overwrites win on surviving bytes.
+// The batch copies submitted payload bytes.
+mapped_file_status mapped_edit_batch_add_overwrite(mapped_edit_batch *batch,
+    uint64_t offset, const void *source, size_t count);
+mapped_file_status mapped_edit_batch_add_insert(mapped_edit_batch *batch,
+    uint64_t offset, const void *source, size_t count);
+mapped_file_status mapped_edit_batch_add_erase(mapped_edit_batch *batch,
+    uint64_t offset, size_t count);
+size_t mapped_edit_batch_size(const mapped_edit_batch *batch);
+void mapped_edit_batch_clear(mapped_edit_batch *batch);
+void mapped_edit_batch_free(mapped_edit_batch *batch);
 
-#define MAPPED_FILE_DETAIL_BACKUP() nullptr
-#define MAPPED_FILE_DETAIL_BACKUP_PATH(path, end) (path)
-// Supply an explicit empty argument for C23 compilers with pre-C23 variadic diagnostics.
-#define MAPPED_FILE_WRITE(...) MAPPED_FILE_DETAIL_WRITE(__VA_ARGS__,)
-#define MAPPED_FILE_DETAIL_WRITE(path_arg, result, ...) \
-    do { \
-        mapped_file_detail_writer mfio_writer MAPPED_FILE_DETAIL_WRITE_CLEANUP = mapped_file_detail_write_begin( \
-            (path_arg), &(result), MAPPED_FILE_DETAIL_BACKUP ## __VA_OPT__(_PATH)(__VA_ARGS__)); \
-        if (mfio_writer.owner) { \
-            MAPPED_FILE_DETAIL_WRITE_TRY \
-            do
+// Adds latch the first error and prevent execution of all queued jobs.
+// Clear and execution (including failure) reset the job count and error.
+// Clear always keeps storage. Execution keeps it only when reuse is true.
+// Call the matching batch_free once when done with a reusable or unsubmitted
+// batch. It releases storage and resets the entire batch, including reuse.
+// Do not access a batch during execution or use objects across library copies.
+// Read retries replay the whole batch after a mapped fault or same-file
+// metadata change. thread_count is a positive maximum including the caller.
+// Use at most one participant per job. The pool grows on demand and keeps
+// idle workers until shutdown. Failed growth runs no callbacks.
+mapped_file_status mapped_file_execute_read_batch(mapped_file *file,
+    mapped_read_batch *batch, size_t max_retries, size_t thread_count);
+// The first valid nonempty edit replaces an eligible existing backup or
+// creates a new one. Move any backup you want to keep before this edit.
+// A retained backup contains the staged post-edit image. The executor
+// confirms it before publishing the source. The caller may share disjoint copies
+// with the executor pool. Writes never replay. Recompute offsets after explicit refresh of a stale source.
+mapped_file_status mapped_file_execute_edit_batch(mapped_file *file,
+    mapped_edit_batch *batch);
+// A nonempty overwrite must fit one supported aligned 4- or 8-byte word
+// wholly inside the file. It atomically stores that word in the backup
+// and confirms the backup before the atomic source store. Read errno or GetLastError after a native failure.
+mapped_file_status mapped_file_execute_atomic_overwrite(mapped_file *file,
+    uint64_t offset, const void *source, size_t count);
 
-#define END_WRITE \
-            while (false); \
-            mapped_file_detail_commit(&mfio_writer); \
-            MAPPED_FILE_DETAIL_WRITE_FINALLY \
-        } \
-    } while (false)
-
-#define MAPPED_FILE_DETAIL_EXIT(reason, again) do { \
-    mapped_file_detail_request_exit(&mfio_request, (reason), (again)); \
-    MAPPED_FILE_DETAIL_TRANSFER; \
-} while (false)
-
-#define EXIT(reason) MAPPED_FILE_DETAIL_EXIT(reason, false)
-#define RETRY(reason) MAPPED_FILE_DETAIL_EXIT(reason, true)
-
-#define ON_ERROR \
-                while (false); MAPPED_FILE_DETAIL_END \
-            } \
-        } else
+// Define at file scope after the callback declaration. List up to sixteen
+// (type, name) pairs after the callback name. Use typedefs for complex types.
+// The callback's first two parameters are const uint8_t * and size_t. An
+// empty file supplies nullptr and 0. Submission evaluates each value once.
+#define MAPPED_READ_DETAIL_FIELD(t, n) t n;
+#define MAPPED_READ_DETAIL_PARAM(t, n) , t n
+#define MAPPED_READ_DETAIL_TYPE(t, n) , t
+#define MAPPED_READ_DETAIL_INIT(t, n) .n = n,
+#define MAPPED_READ_DETAIL_ARG(t, n) , mapped_read_private_args.n
+#define MAPPED_READ_DETAIL_APPLY(op, ...) __VA_OPT__(op __VA_ARGS__)
+#define MAPPED_READ_DETAIL_EACH(op, ...) \
+    MAPPED_READ_DETAIL_PAIRS(op, __VA_ARGS__, , , , , , , , , , , , , , , , , )
+#define MAPPED_READ_DETAIL_PAIRS(op, a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p, ...) \
+    MAPPED_READ_DETAIL_APPLY(op, a) MAPPED_READ_DETAIL_APPLY(op, b) \
+    MAPPED_READ_DETAIL_APPLY(op, c) MAPPED_READ_DETAIL_APPLY(op, d) \
+    MAPPED_READ_DETAIL_APPLY(op, e) MAPPED_READ_DETAIL_APPLY(op, f) \
+    MAPPED_READ_DETAIL_APPLY(op, g) MAPPED_READ_DETAIL_APPLY(op, h) \
+    MAPPED_READ_DETAIL_APPLY(op, i) MAPPED_READ_DETAIL_APPLY(op, j) \
+    MAPPED_READ_DETAIL_APPLY(op, k) MAPPED_READ_DETAIL_APPLY(op, l) \
+    MAPPED_READ_DETAIL_APPLY(op, m) MAPPED_READ_DETAIL_APPLY(op, n) \
+    MAPPED_READ_DETAIL_APPLY(op, o) MAPPED_READ_DETAIL_APPLY(op, p)
+#define MAPPED_READ_DETAIL_LIMIT(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r, ...) \
+    static_assert(sizeof(#r) == 1, "too many callback arguments")
+#define MAPPED_READ_DETAIL_FIRST(first, ...) first
+// Select using the same nonempty pairs that supply the callback arguments.
+#define MAPPED_READ_DETAIL_MARK(t, n) 1
+#define MAPPED_READ_DETAIL_SELECT(...) \
+    MAPPED_READ_DETAIL_FIRST(__VA_OPT__(MAPPED_READ_DETAIL_TYPED,) MAPPED_READ_DETAIL_EMPTY, )
+// Keep padding beyond a lone comma when clang-cl forwards an empty list.
+#define MAPPED_READ_DEFINE_CALLBACK(...) MAPPED_READ_DETAIL_DEFINE(__VA_ARGS__, , , )
+#define MAPPED_READ_DETAIL_DEFINE(fn, ...) \
+    MAPPED_READ_DETAIL_LIMIT(fn, __VA_ARGS__, , , , , , , , , , , , , , , , , ); \
+    MAPPED_READ_DETAIL_SELECT(MAPPED_READ_DETAIL_EACH(MAPPED_READ_DETAIL_MARK, __VA_ARGS__))(fn, __VA_ARGS__) \
+    static_assert(_Generic(&(fn), mapped_file_status (*)(const uint8_t *, \
+        size_t MAPPED_READ_DETAIL_EACH(MAPPED_READ_DETAIL_TYPE, __VA_ARGS__)): 1, \
+        default: 0), "wrong callback signature")
+#define MAPPED_READ_DETAIL_EMPTY(fn, ...) \
+    static mapped_file_status mapped_read_invoke_##fn( \
+        const uint8_t *mapped_read_private_data, size_t mapped_read_private_size, \
+        const void *mapped_read_private_source) \
+    { \
+        (void)mapped_read_private_source; \
+        return (fn)(mapped_read_private_data, mapped_read_private_size); \
+    } \
+    static inline mapped_file_status mapped_read_add_##fn(mapped_read_batch *mapped_read_private_batch) \
+    { \
+        return mapped_read_batch_add_raw(mapped_read_private_batch, mapped_read_invoke_##fn, nullptr, 0); \
+    }
+#define MAPPED_READ_DETAIL_TYPED(fn, ...) \
+    typedef struct { MAPPED_READ_DETAIL_EACH(MAPPED_READ_DETAIL_FIELD, __VA_ARGS__) } mapped_read_args_##fn; \
+    static mapped_file_status mapped_read_invoke_##fn( \
+        const uint8_t *mapped_read_private_data, size_t mapped_read_private_size, \
+        const void *mapped_read_private_source) \
+    { \
+        mapped_read_args_##fn mapped_read_private_args; \
+        memcpy(&mapped_read_private_args, mapped_read_private_source, sizeof mapped_read_private_args); \
+        return (fn)(mapped_read_private_data, mapped_read_private_size \
+            MAPPED_READ_DETAIL_EACH(MAPPED_READ_DETAIL_ARG, __VA_ARGS__)); \
+    } \
+    static inline mapped_file_status mapped_read_add_##fn( \
+        mapped_read_batch *mapped_read_private_batch \
+        MAPPED_READ_DETAIL_EACH(MAPPED_READ_DETAIL_PARAM, __VA_ARGS__)) \
+    { \
+        const mapped_read_args_##fn mapped_read_private_args = { \
+            MAPPED_READ_DETAIL_EACH(MAPPED_READ_DETAIL_INIT, __VA_ARGS__) \
+        }; \
+        return mapped_read_batch_add_raw(mapped_read_private_batch, mapped_read_invoke_##fn, \
+            &mapped_read_private_args, sizeof mapped_read_private_args); \
+    }
+// An explicit empty argument also works with Clang's earlier C23 mode.
+#define MAPPED_READ_DETAIL_ADD_ARGS(all, batch, fn, ...) \
+    MAPPED_READ_DETAIL_FIRST(__VA_OPT__(all,) (batch, fn,), )
+#define MAPPED_READ_DETAIL_EXPAND_ADD(args) MAPPED_READ_DETAIL_ADD args
+#define MAPPED_READ_DETAIL_ADD(batch, fn, ...) mapped_read_add_##fn(batch __VA_OPT__(, __VA_ARGS__))
+#define MAPPED_READ_BATCH_ADD_CALLBACK(...) \
+    MAPPED_READ_DETAIL_EXPAND_ADD(MAPPED_READ_DETAIL_ADD_ARGS((__VA_ARGS__), __VA_ARGS__, ))
 
 #endif

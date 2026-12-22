@@ -1,0 +1,230 @@
+BEGIN regular local
+PASS api (1/2/4 threads)
+PASS reusable (1/2/4 threads)
+PASS invalid (1/2/4 threads)
+PASS read_only (1/2/4 threads)
+PASS reads (1/2/4 threads)
+PASS edits (1/2/4 threads)
+PASS backup (1/2/4 threads)
+PASS atomic (1/2/4 threads)
+PASS metadata (1/2/4 threads)
+PASS concurrency (1/2/4 threads)
+PASS large_pool (up to 130 participants)
+PASS fault (1/2/4 threads)
+PASS 256 generated sequences, 4096 original-offset edits, post-edit backups (192 grew, 59 shrank)
+PASS 18 generated sequences, 1152 original-offset edits, post-edit backups (12 grew, 6 shrank)
+PASS refresh, reserve, sorted and shuffled edits, worker and caller faults
+PASS allocation
+PASS data_unlock
+PASS unmap
+PASS retire_read
+PASS backup_transfer
+PASS injected staging, publication, locking and close failures
+PASS source bytes, sizes, backups and refresh for each publication outcome
+PASS serial write fallback and failed worker retirement
+PASS read mapping reuse, fresh backups, retirement, resize and second writer
+PASS coalesced publication and encompassing flush bounds
+PASS displaced byte counts, coalescing and fresh or retained resize
+PASS signatures
+PASS same_page_truncation
+PASS same_size_regrowth
+PASS external_truncation
+PASS replace_read
+PASS permissions
+PASS replay
+PASS openmp
+Fault round 1 of 1
+PASS drain
+PASS simultaneous
+PASS paired read and edit faults and serialized backup cleanup
+PASS two independent plugin images
+PASS two independent plugin images
+PASS two independent plugin images
+PASS automatic executor lifecycle
+PASS signal guard failure handling
+PASS two independent plugin images
+generations=8 descriptors=7 -> 7
+PASS unlinked generations after host dlclose
+PASS regular local
+BEGIN regular sdcard
+PASS api (1/2/4 threads)
+PASS reusable (1/2/4 threads)
+PASS invalid (1/2/4 threads)
+PASS read_only (1/2/4 threads)
+PASS reads (1/2/4 threads)
+PASS edits (1/2/4 threads)
+PASS backup (1/2/4 threads)
+PASS atomic (1/2/4 threads)
+PASS metadata (1/2/4 threads)
+PASS concurrency (1/2/4 threads)
+PASS large_pool (up to 130 participants)
+PASS fault (1/2/4 threads)
+PASS 256 generated sequences, 4096 original-offset edits, post-edit backups (192 grew, 59 shrank)
+PASS 18 generated sequences, 1152 original-offset edits, post-edit backups (12 grew, 6 shrank)
+PASS refresh, reserve, sorted and shuffled edits, worker and caller faults
+PASS allocation
+PASS data_unlock
+PASS unmap
+PASS retire_read
+PASS backup_transfer
+PASS injected staging, publication, locking and close failures
+PASS source bytes, sizes, backups and refresh for each publication outcome
+PASS serial write fallback and failed worker retirement
+PASS read mapping reuse, fresh backups, retirement, resize and second writer
+PASS coalesced publication and encompassing flush bounds
+PASS displaced byte counts, coalescing and fresh or retained resize
+PASS signatures
+PASS same_page_truncation
+PASS same_size_regrowth
+PASS external_truncation
+PASS replace_read
+PASS replay
+PASS openmp
+Fault round 1 of 1
+PASS drain
+PASS simultaneous
+PASS paired read and edit faults and serialized backup cleanup
+PASS two independent plugin images
+PASS two independent plugin images
+PASS two independent plugin images
+PASS regular sdcard
+BEGIN asan local
+PASS api (1/2/4 threads)
+PASS reusable (1/2/4 threads)
+PASS invalid (1/2/4 threads)
+PASS read_only (1/2/4 threads)
+PASS reads (1/2/4 threads)
+PASS edits (1/2/4 threads)
+PASS backup (1/2/4 threads)
+PASS atomic (1/2/4 threads)
+PASS metadata (1/2/4 threads)
+PASS concurrency (1/2/4 threads)
+PASS large_pool (up to 130 participants)
+PASS fault (1/2/4 threads)
+PASS 256 generated sequences, 4096 original-offset edits, post-edit backups (192 grew, 59 shrank)
+PASS 18 generated sequences, 1152 original-offset edits, post-edit backups (12 grew, 6 shrank)
+PASS refresh, reserve, sorted and shuffled edits, worker and caller faults
+PASS allocation
+PASS data_unlock
+PASS unmap
+PASS retire_read
+PASS backup_transfer
+PASS injected staging, publication, locking and close failures
+PASS source bytes, sizes, backups and refresh for each publication outcome
+PASS serial write fallback and failed worker retirement
+PASS read mapping reuse, fresh backups, retirement, resize and second writer
+PASS coalesced publication and encompassing flush bounds
+PASS displaced byte counts, coalescing and fresh or retained resize
+PASS signatures
+PASS same_page_truncation
+PASS same_size_regrowth
+PASS external_truncation
+PASS replace_read
+PASS permissions
+PASS replay
+PASS openmp
+Fault round 1 of 1
+PASS drain
+PASS simultaneous
+PASS paired read and edit faults and serialized backup cleanup
+PASS two independent plugin images
+PASS two independent plugin images
+PASS two independent plugin images
+PASS automatic executor lifecycle
+PASS signal guard failure handling
+PASS two independent plugin images
+generations=8 descriptors=7 -> 7
+PASS unlinked generations after host dlclose
+PASS asan local
+BEGIN asan sdcard
+PASS api (1/2/4 threads)
+PASS reusable (1/2/4 threads)
+PASS invalid (1/2/4 threads)
+PASS read_only (1/2/4 threads)
+PASS reads (1/2/4 threads)
+PASS edits (1/2/4 threads)
+PASS backup (1/2/4 threads)
+PASS atomic (1/2/4 threads)
+PASS metadata (1/2/4 threads)
+PASS concurrency (1/2/4 threads)
+PASS large_pool (up to 130 participants)
+PASS fault (1/2/4 threads)
+PASS 256 generated sequences, 4096 original-offset edits, post-edit backups (192 grew, 59 shrank)
+PASS 18 generated sequences, 1152 original-offset edits, post-edit backups (12 grew, 6 shrank)
+PASS refresh, reserve, sorted and shuffled edits, worker and caller faults
+PASS allocation
+PASS data_unlock
+PASS unmap
+PASS retire_read
+PASS backup_transfer
+PASS injected staging, publication, locking and close failures
+PASS source bytes, sizes, backups and refresh for each publication outcome
+PASS serial write fallback and failed worker retirement
+PASS read mapping reuse, fresh backups, retirement, resize and second writer
+PASS coalesced publication and encompassing flush bounds
+PASS displaced byte counts, coalescing and fresh or retained resize
+PASS signatures
+PASS same_page_truncation
+PASS same_size_regrowth
+PASS external_truncation
+PASS replace_read
+PASS replay
+PASS openmp
+Fault round 1 of 1
+PASS drain
+PASS simultaneous
+PASS paired read and edit faults and serialized backup cleanup
+PASS two independent plugin images
+PASS two independent plugin images
+PASS two independent plugin images
+PASS asan sdcard
+BEGIN interrupted writes private
+regular PASS interrupted piece, copy error, sync, pre/post confirmation
+regular backup_created PASS recovered bytes and lock reuse
+regular backup_resized PASS recovered bytes and lock reuse
+regular backup_building PASS recovered bytes and lock reuse
+regular backup_piece PASS recovered bytes and lock reuse
+regular copy PASS recovered bytes and lock reuse
+regular backup_synced PASS recovered bytes and lock reuse
+regular after_resize PASS recovered bytes and lock reuse
+regular between_moves PASS recovered bytes and lock reuse
+regular before_flush PASS recovered bytes and lock reuse
+regular source_synced PASS recovered bytes and lock reuse
+asan PASS interrupted piece, copy error, sync, pre/post confirmation
+asan backup_created PASS recovered bytes and lock reuse
+asan backup_resized PASS recovered bytes and lock reuse
+asan backup_building PASS recovered bytes and lock reuse
+asan backup_piece PASS recovered bytes and lock reuse
+asan copy PASS recovered bytes and lock reuse
+asan backup_synced PASS recovered bytes and lock reuse
+asan after_resize PASS recovered bytes and lock reuse
+asan between_moves PASS recovered bytes and lock reuse
+asan before_flush PASS recovered bytes and lock reuse
+asan source_synced PASS recovered bytes and lock reuse
+BEGIN interrupted writes shared
+regular PASS interrupted piece, copy error, sync, pre/post confirmation
+regular backup_created PASS recovered bytes and lock reuse
+regular backup_resized PASS recovered bytes and lock reuse
+regular backup_building PASS recovered bytes and lock reuse
+regular backup_piece PASS recovered bytes and lock reuse
+regular copy PASS recovered bytes and lock reuse
+regular backup_synced PASS recovered bytes and lock reuse
+regular after_resize PASS recovered bytes and lock reuse
+regular between_moves PASS recovered bytes and lock reuse
+regular before_flush PASS recovered bytes and lock reuse
+regular source_synced PASS recovered bytes and lock reuse
+asan PASS interrupted piece, copy error, sync, pre/post confirmation
+asan backup_created PASS recovered bytes and lock reuse
+asan backup_resized PASS recovered bytes and lock reuse
+asan backup_building PASS recovered bytes and lock reuse
+asan backup_piece PASS recovered bytes and lock reuse
+asan copy PASS recovered bytes and lock reuse
+asan backup_synced PASS recovered bytes and lock reuse
+asan after_resize PASS recovered bytes and lock reuse
+asan between_moves PASS recovered bytes and lock reuse
+asan before_flush PASS recovered bytes and lock reuse
+asan source_synced PASS recovered bytes and lock reuse
+BEGIN Android stock TSan control
+start
+Segmentation fault
+No mapped file code was linked into the control.

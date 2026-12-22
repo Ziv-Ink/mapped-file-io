@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <windows.h>
 #include <initguid.h>
 #include <virtdisk.h>
@@ -36,46 +37,55 @@ static DWORD reconnect(HANDLE disk, const wchar_t *path)
     return ERROR_TIMEOUT;
 }
 
-static int exercise(HANDLE disk, const wchar_t *wide_path, const char *path)
-{
-    volatile int attempts = 0, byte = -1;
-    mapped_file_status read_status = MAPPED_FILE_OK;
-    MAPPED_FILE_READ(path, data, size, 1, read_status) {
-        ++attempts;
-        if (size != file_size) EXIT(MAPPED_FILE_IO_ERROR);
-        observed_address = (ULONG_PTR)(data + offset);
-        if (attempts == 1) {
-            DWORD error = reconnect(disk, wide_path);
-            if (error) {
-                fprintf(stderr, "Reconnecting the test VHD failed (%lu)\n", error);
-                EXIT(MAPPED_FILE_IO_ERROR);
-            }
-        }
-        byte = *(const volatile uint8_t *)(data + offset);
-    } ON_ERROR {}
-    printf("pid=%lu attempts=%d exception=%08lx io_status=%08lx read=%d byte=%d\n",
-           GetCurrentProcessId(), attempts, observed_code, io_status, read_status, byte);
-    if (attempts != 2 || observed_code != EXCEPTION_IN_PAGE_ERROR || !io_status ||
-        read_status != MAPPED_FILE_OK || byte != 'A') return 1;
+static int attempts, observed_byte;
+static HANDLE volume;
+static const wchar_t *target;
 
-    mapped_file_status write_status = MAPPED_FILE_OK;
-    MAPPED_FILE_WRITE(path, write_status) {
-        mapped_file_overwrite(offset, "B", 1);
-    } END_WRITE;
-    byte = -1;
-    mapped_file_status verify_status = MAPPED_FILE_OK;
-    MAPPED_FILE_READ(path, data, size, 0, verify_status) {
-        if (size == file_size) byte = data[offset];
-    } ON_ERROR {}
-    printf("pid=%lu write=%d readback=%d byte=%d\n", GetCurrentProcessId(),
-           write_status, verify_status, byte);
-    return write_status != MAPPED_FILE_OK || verify_status != MAPPED_FILE_OK || byte != 'B';
+static mapped_file_status probe(const uint8_t *data, size_t size)
+{
+    if (size != file_size) return MAPPED_FILE_INVALID_ARGUMENT;
+    observed_address = (ULONG_PTR)(data + offset);
+    if (++attempts == 1 && reconnect(volume, target)) return MAPPED_FILE_IO_ERROR;
+    observed_byte = *(const volatile uint8_t *)(data + offset);
+    return MAPPED_FILE_OK;
+}
+MAPPED_READ_DEFINE_CALLBACK(probe);
+
+static mapped_file_status caller(const uint8_t *data, size_t size)
+{
+    return data && size == file_size ? MAPPED_FILE_OK : MAPPED_FILE_INVALID_ARGUMENT;
+}
+MAPPED_READ_DEFINE_CALLBACK(caller);
+
+static int exercise(HANDLE disk, const wchar_t *wide_path, const char *path, bool worker)
+{
+    volume = disk;
+    target = wide_path;
+    mapped_file *f;
+    mapped_read_batch b = {0};
+    if (mapped_file_open(&f, path, "mfio-unused.bak") ||
+        (worker && MAPPED_READ_BATCH_ADD_CALLBACK(&b, caller)) ||
+        MAPPED_READ_BATCH_ADD_CALLBACK(&b, probe)) return 1;
+    mapped_file_status first = mapped_file_execute_read_batch(f, &b, 0, 2);
+    printf("first=%d exception=%08lx io=%08lx\n", first, observed_code, io_status);
+    if (!first || observed_code != EXCEPTION_IN_PAGE_ERROR || !io_status ||
+        mapped_file_refresh(f) ||
+        (worker && MAPPED_READ_BATCH_ADD_CALLBACK(&b, caller)) || MAPPED_READ_BATCH_ADD_CALLBACK(&b, probe) ||
+        mapped_file_execute_read_batch(f, &b, 0, 2) || attempts != 2 || observed_byte != 'A') return 1;
+    mapped_edit_batch edits = {0};
+    if (mapped_edit_batch_add_overwrite(&edits, offset, "B", 1) || mapped_file_execute_edit_batch(f, &edits) ||
+        (worker && MAPPED_READ_BATCH_ADD_CALLBACK(&b, caller)) || MAPPED_READ_BATCH_ADD_CALLBACK(&b, probe) ||
+        mapped_file_execute_read_batch(f, &b, 0, 2) || observed_byte != 'B') return 1;
+    mapped_edit_batch_free(&edits);
+    mapped_read_batch_free(&b);
+    mapped_file_close(f, true);
+    return mapped_file_executor_shutdown() != MAPPED_FILE_OK;
 }
 
 int wmain(int argc, wchar_t **argv)
 {
     char path[4 * MAX_PATH];
-    if (argc != 3 || !WideCharToMultiByte(CP_UTF8, 0, argv[2], -1, path, sizeof(path), nullptr, nullptr))
+    if (argc != 4 || !WideCharToMultiByte(CP_UTF8, 0, argv[2], -1, path, sizeof(path), nullptr, nullptr))
         return 1;
     VIRTUAL_STORAGE_TYPE type = {VIRTUAL_STORAGE_TYPE_DEVICE_VHD, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT};
     OPEN_VIRTUAL_DISK_PARAMETERS open = {.Version = OPEN_VIRTUAL_DISK_VERSION_1, .Version1.RWDepth = 1};
@@ -88,7 +98,7 @@ int wmain(int argc, wchar_t **argv)
     }
     // Let runtime handlers service their own faults before this test observer.
     void *observer = AddVectoredExceptionHandler(0, observe);
-    int result = observer ? exercise(disk, argv[2], path) : 1;
+    int result = observer ? exercise(disk, argv[2], path, !wcscmp(argv[3], L"worker")) : 1;
     if (observer) RemoveVectoredExceptionHandler(observer);
     CloseHandle(disk);
     return result;

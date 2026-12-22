@@ -30,6 +30,15 @@ jobs:
             runner: macos-26
             config: Debug
             sanitizer: address,undefined
+          - name: macOS ARM64 ThreadSanitizer
+            runner: macos-26
+            config: Release
+            sanitizer: thread
+          - name: Linux Clang strict
+            runner: ubuntu-24.04
+            config: Release
+            sanitizer: none
+            compiler: clang-18
           - name: Linux GCC strict
             runner: ubuntu-24.04
             config: Release
@@ -68,7 +77,7 @@ jobs:
         run: >-
           cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.config }}
           -DMAPPED_FILE_IO_SANITIZER=${{ matrix.sanitizer }}
-          -DMAPPED_FILE_IO_TEST_OPENMP=${{ runner.os == 'Linux' && (matrix.sanitizer == 'none' || matrix.sanitizer == 'address,undefined') && 'ON' || 'OFF' }}
+          -DMAPPED_FILE_IO_TEST_OPENMP=${{ runner.os == 'Linux' && !matrix.compiler && (matrix.sanitizer == 'none' || matrix.sanitizer == 'address,undefined') && 'ON' || 'OFF' }}
       - name: Build
         run: cmake --build build --parallel
       - name: Test
@@ -81,17 +90,31 @@ jobs:
           sudo mount -t tmpfs -o "size=8m,uid=$(id -u),gid=$(id -g),mode=0700,nodev,nosuid,noexec" tmpfs "$mount_dir"
           (
             cd "$mount_dir"
-            python3 "$GITHUB_WORKSPACE/tests/full_disk.py" --mounted "$GITHUB_WORKSPACE/build/scope_failures_test"
+            python3 "$GITHUB_WORKSPACE/tests/full_disk.py" --mounted "$GITHUB_WORKSPACE/build/failure_test"
           )
 
   windows:
-    name: Windows x64 strict (${{ matrix.sanitizer }})
+    name: Windows x64 ${{ matrix.profile }}
     runs-on: windows-2022
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        sanitizer: [address, undefined]
+        include:
+          - profile: clang-cl
+            sanitizer: none
+          - profile: clang-cl ASan
+            sanitizer: address
+          - profile: clang-cl UBSan
+            sanitizer: undefined
+          - profile: MSVC
+            compiler: cl
+            sanitizer: none
+          - profile: MSVC ASan
+            compiler: cl
+            sanitizer: none
+            config: RelWithDebInfo
+            flags: -DCMAKE_C_FLAGS=/fsanitize=address -DCMAKE_EXE_LINKER_FLAGS=/INCREMENTAL:NO -DCMAKE_SHARED_LINKER_FLAGS=/INCREMENTAL:NO
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -101,6 +124,20 @@ jobs:
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "vs=%%i"
           call "%vs%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cmake -S . -B build -G Ninja "-DCMAKE_C_COMPILER=C:/Program Files/LLVM/bin/clang-cl.exe" -DCMAKE_BUILD_TYPE=Release -DMAPPED_FILE_IO_SANITIZER=${{ matrix.sanitizer }} || exit /b 1
+          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          cmake -S . -B build -G Ninja "-DCMAKE_C_COMPILER=${{ matrix.compiler || 'C:/Program Files/LLVM/bin/clang-cl.exe' }}" -DCMAKE_BUILD_TYPE=${{ matrix.config || 'Release' }} -DMAPPED_FILE_IO_SANITIZER=${{ matrix.sanitizer }} ${{ matrix.flags }} || exit /b 1
           cmake --build build --parallel || exit /b 1
           ctest --test-dir build --output-on-failure --no-tests=error
+
+  android:
+    name: Android arm64 build and callback diagnostics
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile strict, ASan and UBSan fixtures
+        run: |
+          cc="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+          sh tests/nomad/build.sh "$cc" build-android

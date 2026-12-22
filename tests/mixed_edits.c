@@ -1,4 +1,5 @@
 #include "../mapped_file_io.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,12 +11,13 @@
 #include <unistd.h>
 #endif
 
-enum { trials = 256, edits_per_trial = 16, max_initial = 128, max_edit = 16,
+enum { max_initial = 65537, max_edit = 8193, edits_per_trial = 64,
        capacity = max_initial + edits_per_trial * max_edit };
 enum edit_kind { overwrite, insert, erase };
 static uint32_t random_state = 231123;
 static unsigned trial, step;
 
+static const char *lock_path;
 #define CHECK(x) do { \
     if (!(x)) { \
         fprintf(stderr, "mixed edits seed 231123, trial %u, step %u, line %d: %s\n", \
@@ -46,69 +48,117 @@ static void check_bytes(const char *path, const uint8_t *expected, size_t length
     FILE *file = fopen(path, "rb");
 #endif
     CHECK(file);
-    uint8_t bytes[capacity];
+    static uint8_t bytes[capacity];
     CHECK(fread(bytes, 1, length, file) == length);
     CHECK(memcmp(bytes, expected, length) == 0);
     CHECK(fgetc(file) == EOF && !ferror(file) && fclose(file) == 0);
 }
 
-int main(void)
+// Exercise insertion sort and both radix buffer parities. The last few
+// records in offset order overlap after a long disjoint prefix.
+static void late_overlap(unsigned long pid)
 {
-#ifdef __ANDROID__
-    struct sigaction action = {.sa_handler = SIG_DFL};
-    CHECK(sigemptyset(&action.sa_mask) == 0 && sigaction(SIGBUS, &action, nullptr) == 0);
-#endif
+    static uint8_t initial[65536], expected[65536];
+    for (size_t count = 63; count <= 65; ++count) {
+        for (size_t size = 256; size <= sizeof initial; size *= 256) {
+            char path[64], backup[64];
+            snprintf(path, sizeof path, "overlap-%lu", pid);
+            snprintf(backup, sizeof backup, "overlap-%lu-backup", pid);
+            FILE *fp = fopen(path, "wbx");
+            CHECK(fp && fwrite(initial, 1, size, fp) == size && !fclose(fp));
+            mapped_file *file = nullptr;
+            CHECK(!mapped_file_open(&file, path, backup));
+            mapped_edit_batch batch = {.reuse = true};
+            memset(expected, 0, size);
+            CHECK(!mapped_edit_batch_add_insert(&batch, 200, "A", 1));
+            CHECK(!mapped_edit_batch_add_overwrite(&batch, 196, "abcdefgh", 8));
+            for (size_t i = count - 5; i; --i) {
+                expected[i] = (uint8_t)i;
+                CHECK(!mapped_edit_batch_add_overwrite(&batch, i, &expected[i], 1));
+            }
+            CHECK(!mapped_edit_batch_add_erase(&batch, 199, 4));
+            CHECK(!mapped_edit_batch_add_overwrite(&batch, 198, "XYZ!", 4));
+            CHECK(!mapped_edit_batch_add_insert(&batch, 200, "B", 1));
+            CHECK(mapped_edit_batch_size(&batch) == count);
+            CHECK(!mapped_file_execute_edit_batch(file, &batch));
+            // The second overwrite wins at 198. Both inserts survive the erase.
+            memcpy(expected + 196, "abXABh", 6);
+            check_bytes(path, expected, size - 2);
+            check_bytes(backup, expected, size - 2);
+            mapped_edit_batch_free(&batch);
+            CHECK(!mapped_file_close(file, true) && !remove(path));
+        }
+    }
+}
+
+int main(int argc, char **argv)
+{
+    bool wide = argc == 2 && !strcmp(argv[1], "wide");
+    CHECK(argc == 1 || wide);
+    unsigned trials = wide ? 18 : 256;
+    unsigned steps = wide ? edits_per_trial : 16;
+    unsigned edit_limit = wide ? max_edit : 16;
+    unsigned grown = 0, shrunk = 0;
+    lock_path = getenv("MFIO_SIGNAL_LOCK_PATH");
+    CHECK(lock_path ? !mapped_file_executor_set_lock_path(lock_path) : !mapped_file_executor_set_single_instance());
+    mapped_edit_batch batch = {0};
+
 #ifdef _WIN32
     unsigned long pid = GetCurrentProcessId();
 #else
     unsigned long pid = (unsigned long)getpid();
 #endif
+    if (wide) late_overlap(pid);
     for (trial = 0; trial < trials; ++trial) {
         step = 0;
         char original[64], backup[64];
         snprintf(original, sizeof original, "mixed-%lu-%u", pid, trial);
         snprintf(backup, sizeof backup, "mixed-%lu-%u-before", pid, trial);
-        bool with_backup = trial % 8 == 0;
-        size_t initial_length = trial % 16 == 0 ? 0 : next_random() % (max_initial + 1);
-        uint8_t initial[max_initial], expected[capacity];
+        // Straddle several common page sizes on both sides of each boundary.
+        static const size_t sizes[] = {4095, 4096, 4097, 16383, 16384, 16385,
+                                       32767, 32768, 32769, 65535, 65536, 65537};
+        size_t initial_length = wide ? sizes[trial % (sizeof sizes / sizeof *sizes)]
+                                     : (trial % 16 == 0 ? 0 : next_random() % 129);
+        static uint8_t initial[max_initial], expected[capacity], surviving[max_initial];
         random_bytes(initial, initial_length);
-        memcpy(expected, initial, initial_length);
-        uint8_t surviving[max_initial];
         memcpy(surviving, initial, initial_length);
-        bool removed[max_initial] = {};
-        struct { size_t at, count; uint8_t bytes[max_edit]; } inserted[edits_per_trial];
+        static bool removed[max_initial];
+        memset(removed, 0, initial_length * sizeof *removed);
+        static struct { size_t at, count; uint8_t bytes[max_edit]; } inserted[edits_per_trial];
         size_t inserts = 0;
         FILE *file = fopen(original, "wbx");
         CHECK(file && fwrite(initial, 1, initial_length, file) == initial_length && fclose(file) == 0);
 
-        mapped_file_status status = MAPPED_FILE_OK;
-        MAPPED_FILE_WRITE(original, status, with_backup ? backup : nullptr) {
-            for (step = 0; step < edits_per_trial; ++step) {
-                enum edit_kind kind = (enum edit_kind)(next_random() % 3);
-                size_t at = next_random() % (initial_length + 1);
-                size_t count = next_random() % (max_edit + 1);
-                if (kind != insert && count > initial_length - at) count = initial_length - at;
-                uint8_t payload[max_edit];
-                random_bytes(payload, count);
-                switch (kind) {
-                case overwrite:
-                    memcpy(surviving + at, payload, count);
-                    CHECK(mapped_file_overwrite(at, payload, count) == MAPPED_FILE_OK);
-                    break;
-                case insert:
-                    inserted[inserts].at = at;
-                    inserted[inserts].count = count;
-                    memcpy(inserted[inserts++].bytes, payload, count);
-                    CHECK(mapped_file_insert(at, payload, count) == MAPPED_FILE_OK);
-                    break;
-                case erase:
-                    for (size_t j = 0; j < count; ++j) removed[at + j] = true;
-                    CHECK(mapped_file_erase(at, count) == MAPPED_FILE_OK);
-                    break;
-                }
+        mapped_file *object;
+        CHECK(!mapped_file_open(&object, original, backup));
+        mapped_edit_batch_clear(&batch);
+        for (step = 0; step < steps; ++step) {
+            enum edit_kind kind = (enum edit_kind)(next_random() % 3);
+            size_t at = next_random() % (initial_length + 1);
+            size_t count = next_random() % (edit_limit + 1);
+            // Keep inserting into erased spans, but force some net shrinks.
+            if (wide && trial % 3 == 1 && kind == insert) count %= 32;
+            if (kind != insert && count > initial_length - at) count = initial_length - at;
+            uint8_t payload[max_edit];
+            random_bytes(payload, count);
+            switch (kind) {
+            case overwrite:
+                memcpy(surviving + at, payload, count);
+                CHECK(mapped_edit_batch_add_overwrite(&batch, at, payload, count) == MAPPED_FILE_OK);
+                break;
+            case insert:
+                inserted[inserts].at = at;
+                inserted[inserts].count = count;
+                memcpy(inserted[inserts++].bytes, payload, count);
+                CHECK(mapped_edit_batch_add_insert(&batch, at, payload, count) == MAPPED_FILE_OK);
+                break;
+            case erase:
+                for (size_t j = 0; j < count; ++j) removed[at + j] = true;
+                CHECK(mapped_edit_batch_add_erase(&batch, at, count) == MAPPED_FILE_OK);
+                break;
             }
-        } END_WRITE;
-        CHECK(status == MAPPED_FILE_OK);
+        }
+        CHECK(mapped_file_execute_edit_batch(object, &batch) == MAPPED_FILE_OK);
         size_t length = 0;
         for (size_t at = 0; at <= initial_length; ++at) {
             for (size_t i = 0; i < inserts; ++i) {
@@ -119,11 +169,26 @@ int main(void)
             if (at < initial_length && !removed[at]) expected[length++] = surviving[at];
         }
         check_bytes(original, expected, length);
-        if (with_backup) {
-            check_bytes(backup, initial, initial_length);
-            CHECK(remove(backup) == 0);
+        if (length < initial_length) ++shrunk;
+        if (length > initial_length) ++grown;
+        FILE *staged = fopen(backup, "rb");
+        bool has_backup = staged != nullptr;
+        if (has_backup) {
+            CHECK(!fclose(staged));
+            check_bytes(backup, expected, length);
+        } else CHECK(errno == ENOENT && length == initial_length && !memcmp(expected, initial, length));
+        bool remove_backup = trial % 2 == 0;
+        CHECK(!mapped_file_close(object, remove_backup));
+        if (!remove_backup && has_backup) {
+            check_bytes(backup, expected, length);
+            CHECK(!remove(backup));
         }
+        CHECK(!fopen(backup, "rb") && errno == ENOENT);
         CHECK(remove(original) == 0);
     }
-    puts("PASS 256 generated sequences, 4096 original-offset edits, 32 pre-edit backups");
+    mapped_edit_batch_free(&batch);
+    CHECK(!mapped_file_executor_shutdown());
+    CHECK(grown && shrunk);
+    printf("PASS %u generated sequences, %u original-offset edits, post-edit backups (%u grew, %u shrank)\n",
+           trials, trials * steps, grown, shrunk);
 }
