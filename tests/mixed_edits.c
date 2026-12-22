@@ -91,6 +91,50 @@ static void late_overlap(unsigned long pid)
     }
 }
 
+// A sorted batch and its stable reordering must produce the same shifts.
+// Reuse the arena after a rejected batch, then cancel the shift mid-file.
+static void disjoint_edits(unsigned long pid)
+{
+    mapped_edit_batch b = {.reuse = true};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        char path[64], backup[64];
+        snprintf(path, sizeof path, "disjoint-%lu", pid);
+        snprintf(backup, sizeof backup, "disjoint-%lu-backup", pid);
+        FILE *fp = fopen(path, "wbx");
+        CHECK(fp && fwrite("0123456789", 1, 10, fp) == 10 && !fclose(fp));
+        mapped_file *file = nullptr;
+        CHECK(!mapped_file_open(&file, path, backup));
+        if (pass) CHECK(!mapped_edit_batch_add_insert(&b, 8, "!", 1));
+        char payload[] = "AB";
+        CHECK(!mapped_edit_batch_add_insert(&b, 1, payload, 2));
+        payload[0] = 'C';
+        CHECK(!mapped_edit_batch_add_insert(&b, 1, payload, 1));
+        CHECK(!mapped_edit_batch_add_erase(&b, 1, 2));
+        CHECK(!mapped_edit_batch_add_overwrite(&b, 4, "xy", 2));
+        if (!pass) CHECK(!mapped_edit_batch_add_insert(&b, 8, "!", 1));
+        CHECK(!mapped_file_execute_edit_batch(file, &b));
+        static const uint8_t first[] = "0ABC3xy67!89";
+        check_bytes(path, first, sizeof first - 1);
+        check_bytes(backup, first, sizeof first - 1);
+
+        CHECK(!mapped_edit_batch_add_insert(&b, 0, "z", 1));
+        CHECK(!mapped_edit_batch_add_erase(&b, 11, 2));
+        CHECK(mapped_file_execute_edit_batch(file, &b) == MAPPED_FILE_INVALID_ARGUMENT);
+        check_bytes(path, first, sizeof first - 1);
+        check_bytes(backup, first, sizeof first - 1);
+
+        CHECK(!mapped_edit_batch_add_erase(&b, 1, 3));
+        CHECK(!mapped_edit_batch_add_insert(&b, 7, "abc", 3));
+        CHECK(!mapped_edit_batch_add_insert(&b, 12, "?", 1));
+        CHECK(!mapped_file_execute_edit_batch(file, &b));
+        static const uint8_t second[] = "03xyabc67!89?";
+        check_bytes(path, second, sizeof second - 1);
+        check_bytes(backup, second, sizeof second - 1);
+        CHECK(!mapped_file_close(file, true) && !remove(path));
+    }
+    mapped_edit_batch_free(&b);
+}
+
 int main(int argc, char **argv)
 {
     bool wide = argc == 2 && !strcmp(argv[1], "wide");
@@ -109,6 +153,7 @@ int main(int argc, char **argv)
     unsigned long pid = (unsigned long)getpid();
 #endif
     if (wide) late_overlap(pid);
+    else disjoint_edits(pid);
     for (trial = 0; trial < trials; ++trial) {
         step = 0;
         char original[64], backup[64];

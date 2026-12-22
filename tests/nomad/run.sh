@@ -11,7 +11,7 @@ export MFIO_SIGNAL_LOCK_PATH="$root/guard.lock"
 for profile in regular asan;do
  bin="$root/$profile"
  chmod +x "$bin"/batch "$bin"/mixed_edits "$bin"/failures "$bin"/posix "$bin"/signatures "$bin"/generations "$bin"/peer_host "$bin"/copy_host "$bin"/omp "$bin"/resources
- chmod +x "$bin"/guard_test "$bin"/optimized
+ chmod +x "$bin"/guard_test "$bin"/optimized "$bin"/snapshot
  export LD_LIBRARY_PATH=$bin ASAN_OPTIONS=handle_sigbus=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1
  for kind in local sdcard;do
    if [ "$kind" = local ];then cd "$bin";else cd "$shared";fi
@@ -20,6 +20,7 @@ for profile in regular asan;do
    "$bin"/mixed_edits
    "$bin"/mixed_edits wide
    "$bin"/optimized
+   if [ "$kind" = sdcard ];then "$bin"/snapshot --shared;else "$bin"/snapshot;fi
    for m in allocation data_unlock unmap retire_read backup_transfer;do "$bin"/resources "$m";done
    "$bin"/failures
    "$bin"/failures write_pool

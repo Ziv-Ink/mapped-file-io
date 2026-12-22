@@ -38,10 +38,26 @@ with `reuse` enabled.
 ## Locking and mapping lifetime
 
 Opening a file records its identity, size and modification time. The
-library maps it on first use. A retained handle saves setup work, but
-the path can still be replaced and permissions can change. Each operation
-checks the requested access and compares the open file with the path.
-It checks again before reporting success.
+library maps it on first use. Each nonempty operation compares the
+descriptor with the path under the data lock and checks again before
+reporting success.
+
+On POSIX each handle keeps one snapshot of the last successful source
+open. Opening or refreshing the handle establishes read access. The
+first write needs an `O_RDWR` open, which covers reads and writes. Before
+reusing that access, the library checks the effective user and group
+and compares the path's device, inode, size, modification time, change
+time, mode, owner and group with the snapshot. If a check fails or the
+operation needs more access, it tries the requested open again. A new
+read-only open replaces any previous write validation, even when the
+retained descriptor is still writable.
+
+A confirmed write updates the snapshot's timestamps and size if the
+identity, mode, owner and group still match. A read never advances the
+snapshot this way. A failed execution discards the validation. Changes
+to supplementary groups or external access policy can go undetected
+when the checked fields stay the same. Windows repeats the open on
+every operation to check sharing restrictions.
 
 A read can accept a newer version of the same file. A write needs the
 version accepted for writing. Reading an externally edited file doesn't
@@ -109,11 +125,16 @@ in the backup. Once the backup is ready, the library can copy the
 changed ranges straight back.
 
 Sorted, disjoint overwrites need one piece per edit. Ordered mixed edits
-also need space for the original bytes that shift. For unordered edits,
-the planner sorts an array of submission indices. It uses stable insertion
-sort below 64 edits and stable radix sort from 64 onward. For overlapping
-edits it reuses spare index storage for a heap that tracks the most
-recent active overwrite. Inserts at the same offset keep their order.
+also need space for the original bytes that shift. Once the first pass
+confirms the edits are disjoint and in order, the planner can skip further
+overlap checks. It tracks the output size and piece count locally until
+the last piece fits.
+
+For unordered edits, the planner sorts an array of submission indices.
+It uses stable insertion sort below 64 edits and stable radix sort from
+64 onward. If the sorted edits overlap, it discards the partial plan and
+uses spare index storage for a heap that tracks the most recent active
+overwrite. Inserts at the same offset keep their order.
 
 Each open file can keep up to 1 MiB of planning memory until close.
 Larger plans use temporary storage that the operation releases on return.

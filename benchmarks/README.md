@@ -12,6 +12,7 @@ work=$(mktemp -d)
 python3 benchmarks/prepare.py . "$work"
 cd "$work"
 clang -std=gnu23 -O3 -flto -Wall -Wextra -Werror -pthread bench.c -o trial
+./trial --self-test
 ./trial . > port-macos-26.6.1-apple-m5-apfs.csv
 ```
 
@@ -31,14 +32,31 @@ with Python 3.9 or later. It accepts a subset of platforms, checks every
 expected method, round, slot and timing interval in each file, and writes
 `summary.csv` and `comparison.html`.
 
+## Verification
+
+Each 32-byte record starts with its three-byte index and a generation
+byte. A deterministic pseudorandom sequence fills the remaining bytes.
+Each write round changes the generation. The harness independently checks
+the requested offsets and resets the result buffer before each read.
+Run `--self-test` to check that a wrong record, a change that preserves
+the byte sum, and a changed last byte all fail verification.
+
+Keep these results separate from older runs that timed an additive checksum.
+The read workload now measures copying the entire record. Shuffled access
+visits the same dense prefix as sorted access.
+
 ## What the times include
 
 Each group runs one untimed warm-up. Each method occupies every timing
 slot equally often. Each has its own identically seeded file. The program
-checks read sums or every output byte and the length of every written file
-after each trial, outside the timer. This also warms the cache. The order
+checks every byte of each requested record in submission order. It also
+checks the length and contents of the entire source and any backup after
+every write. These checks run outside the timer and warm the cache. The order
 of workloads and platforms is fixed. Tiny times include timer overhead
-and individual phases can be shorter than one clock tick.
+and individual phases can be shorter than one clock tick. On macOS a
+retained one-record read can finish within one tick, so each method runs
+32 requests per timed round for that case. Every result has its own slot.
+The CSV reports the average per request for that round.
 
 - `open` includes opening and closing once per request. `keep` retains
   handles across requests. Retaining a handle lets mapped writes reuse a
@@ -50,8 +68,8 @@ and individual phases can be shorter than one clock tick.
   These last two measure steady state after allocation.
 - `stdio` uses a single buffered stream. `stdio_dual` applies each edit
   to a matching second file first. It lacks the library's recovery and
-  locking guarantees. Both skip redundant seeks. Reads use one stream
-  and compare the same checksum with the mapped callbacks. The thread
+  locking guarantees. Both skip redundant seeks. For reads, both methods
+  copy 32 bytes per record into preallocated result slots. The thread
   column gives the requested read participants. Writes use the internal
   copy policy.
 - Small records are 32 bytes within the prefix of a 1 MiB file. Read

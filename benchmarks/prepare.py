@@ -6,7 +6,7 @@ src,out=map(Path,sys.argv[1:])
 out.mkdir(parents=True,exist_ok=True)
 for name in ('mapped_file_io.h','mapped_file_io.c'):
     print(name,hashlib.sha256((src/name).read_bytes()).hexdigest())
-for name in ("bench.c", "windows.cmd"):
+for name in ("bench.c", "windows.cmd", "fixture.h"):
     shutil.copyfile(Path(__file__).with_name(name), out/name)
 shutil.copyfile(src/'mapped_file_io.h',out/'mapped_file_io.h')
 body=(src/'mapped_file_io.c').read_text()

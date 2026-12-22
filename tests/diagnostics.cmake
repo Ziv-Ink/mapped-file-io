@@ -42,7 +42,7 @@ endif()
 if(MAPPED_FILE_IO_SANITIZER STREQUAL "thread" AND CMAKE_C_COMPILER_ID STREQUAL "GNU"
    AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # These fixtures include the implementation in their translation units.
-    set_property(SOURCE mapped_file_io.c tests/optimized.c tests/failures.c tests/resources.c tests/guard_failures.c APPEND PROPERTY COMPILE_OPTIONS -U_FORTIFY_SOURCE)
+    set_property(SOURCE mapped_file_io.c tests/optimized.c tests/snapshot.c tests/failures.c tests/resources.c tests/guard_failures.c APPEND PROPERTY COMPILE_OPTIONS -U_FORTIFY_SOURCE)
 endif()
 add_compile_options("-fsanitize=${MAPPED_FILE_IO_SANITIZER}" -fno-sanitize-recover=all)
 if(NOT MSVC)

@@ -23,6 +23,7 @@ for profile in regular asan;do
         "$cc" $opts $flags $extra ./mapped_file_io.c "./tests/$t.c" -ldl -o "$out/$t"
     done
     "$cc" $opts $flags -DMAPPED_FILE_TEST_HOOKS ./tests/failures.c -ldl -o "$out/failures"
+    "$cc" $opts $flags ./tests/snapshot.c -ldl -o "$out/snapshot"
     "$cc" $opts $flags ./tests/optimized.c -ldl -o "$out/optimized"
     "$cc" $opts $flags ./tests/resources.c -ldl -o "$out/resources"
     "$cc" $opts $flags ./tests/guard_failures.c -ldl -o "$out/guard_test"

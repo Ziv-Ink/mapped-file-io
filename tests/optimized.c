@@ -178,6 +178,23 @@ static void planning_storage(void)
     mapped_edit_batch b = {0};
     write_plan plan = {0};
 
+    // Simulate a maximum-size file without allocating it. Insertion can
+    // overflow either at the payload itself or when placing the final tail.
+    for (size_t at = 0; ; at = PTRDIFF_MAX) {
+        CHECK(!mapped_edit_batch_add_insert(&b, at, "x", 1));
+        CHECK(plan_edits(&f, b.private_arena, &plan, PTRDIFF_MAX) == MAPPED_FILE_INVALID_ARGUMENT);
+        CHECK(!plan.count && !plan.size);
+        mapped_edit_batch_clear(&b);
+        if (at == PTRDIFF_MAX) break;
+    }
+    CHECK(!mapped_edit_batch_add_insert(&b, 0, "x", 1));
+    CHECK(!mapped_edit_batch_add_erase(&b, 0, 1));
+    CHECK(!plan_edits(&f, b.private_arena, &plan, PTRDIFF_MAX));
+    CHECK(plan.size == PTRDIFF_MAX && plan.count == 1);
+    CHECK(plan.pieces[0].dest == 0 && plan.pieces[0].count == 1 && *plan.pieces[0].payload == 'x');
+    mapped_edit_batch_clear(&b);
+    plan = (write_plan){0};
+
     // Two insertions shift the intervening bytes and the tail.
     CHECK(!mapped_edit_batch_add_insert(&b, 1, "x", 1));
     CHECK(!mapped_edit_batch_add_insert(&b, 3, "y", 1));

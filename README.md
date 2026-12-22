@@ -362,6 +362,11 @@ before writing again. Recalculate offsets even if a read succeeded.
 An external edit can leave both the size and timestamp unchanged.
 After a refresh, the next write rebuilds the backup even in that case.
 
+On POSIX, a handle can reuse a [previous access check](IMPLEMENTATION.md#locking-and-mapping-lifetime).
+If your application changes supplementary groups or access policy, close
+and reopen the file before continuing. Those changes can be invisible to
+the library.
+
 ### What to do when a call fails
 
 If a write fails while building the backup or updating the source, call

@@ -104,6 +104,12 @@ typedef struct {
     int64_t seconds;
     uint32_t fraction;
     bool identified;
+#ifndef _WIN32
+    mode_t mode;
+    uid_t owner;
+    gid_t group;
+    struct timespec changed_at;
+#endif
 } metadata;
 
 typedef struct {
@@ -168,7 +174,20 @@ typedef struct {
     char *pending;
 } staging_file;
 
+enum access_mode { attributes, readable, writable };
+#ifndef _WIN32
+typedef struct {
+    metadata seen;
+    uid_t user;
+    gid_t group;
+    enum access_mode mode;
+} access_snapshot;
+#endif
+
 struct mapped_file {
+#ifndef _WIN32
+    access_snapshot validation;
+#endif
     char *path, *backup;
     entry cached;
     staging_file staging;
@@ -190,7 +209,6 @@ typedef struct {
     void *allocation;
     size_t count, size;
 } write_plan;
-enum access_mode { attributes, readable, writable };
 static bool same_identity(const metadata *a, const metadata *b)
 {
     return memcmp(a->id, b->id, sizeof a->id) == 0;
@@ -899,10 +917,15 @@ static uint32_t from_stat(const struct stat *st, metadata *out)
     if (!S_ISREG(st->st_mode)) return EINVAL;
     if (st->st_size < 0 || (uintmax_t)st->st_size > PTRDIFF_MAX) return EOVERFLOW;
 #if defined(__APPLE__)
+    out->changed_at = st->st_ctimespec;
     struct timespec time = st->st_mtimespec;
 #else
+    out->changed_at = st->st_ctim;
     struct timespec time = st->st_mtim;
 #endif
+    out->mode = st->st_mode;
+    out->owner = st->st_uid;
+    out->group = st->st_gid;
     out->size = (size_t)st->st_size;
     out->seconds = time.tv_sec;
     out->fraction = (uint32_t)time.tv_nsec;
@@ -1774,23 +1797,25 @@ static mapped_file_status grow_arena(batch_arena **storage, size_t record_size,
 __attribute__((always_inline))
 #endif
 static inline mapped_file_status reserve_record(batch_arena **storage, size_t record_size,
-                                                const void *bytes, size_t length,
-                                                size_t *from_end)
+                                                size_t length)
 {
     const size_t maximum = (size_t)PTRDIFF_MAX / batch_alignment * batch_alignment;
     if (length > maximum) return MAPPED_FILE_INVALID_ARGUMENT;
     size_t extra = record_size + length;
     batch_arena *arena = *storage;
     // Successful appends keep the header, records and tail within capacity.
-    if (!arena || extra > arena->capacity - sizeof *arena - arena->count * record_size - arena->used) {
-        mapped_file_status status = grow_arena(storage, record_size, extra, maximum, false);
-        if (status) return status;
-        arena = *storage;
-    }
-    arena->used += length;
-    *from_end = length ? arena->used : 0;
-    if (length) memcpy((uint8_t *)arena + arena->capacity - *from_end, bytes, length);
+    if (!arena || extra > arena->capacity - sizeof *arena - arena->count * record_size - arena->used)
+        return grow_arena(storage, record_size, extra, maximum, false);
     return MAPPED_FILE_OK;
+}
+
+static inline size_t store_bytes(batch_arena *arena, const void *bytes, size_t length)
+{
+    if (!length) return 0;
+    size_t from_end = arena->used + length;
+    arena->used = from_end;
+    memcpy((uint8_t *)arena + (arena->capacity - from_end), bytes, length);
+    return from_end;
 }
 
 mapped_file_status mapped_read_batch_reserve(mapped_read_batch *batch,
@@ -1822,11 +1847,10 @@ MFIO_SUBMIT mapped_file_status mapped_read_batch_add_raw(mapped_read_batch *batc
     if (inside) return batch->private_status = MAPPED_FILE_NESTED;
     if (!invoke || (arg_bytes != 0) != (args != nullptr))
         return batch->private_status = MAPPED_FILE_INVALID_ARGUMENT;
-    size_t from_end;
-    mapped_file_status status = reserve_record(&batch->private_arena, sizeof(read_job),
-                                                args, arg_bytes, &from_end);
+    mapped_file_status status = reserve_record(&batch->private_arena, sizeof(read_job), arg_bytes);
     if (status) return batch->private_status = status;
     batch_arena *arena = batch->private_arena;
+    size_t from_end = store_bytes(arena, args, arg_bytes);
     read_job *jobs = (void *)(arena + 1);
     jobs[arena->count++] = (read_job){invoke, from_end};
     return MAPPED_FILE_OK;
@@ -1841,13 +1865,15 @@ static inline mapped_file_status append(mapped_edit_batch *batch, enum edit_kind
     if (!count) return MAPPED_FILE_OK;
     if (at > PTRDIFF_MAX || count > PTRDIFF_MAX || (!source && kind != erase))
         return batch->private_status = MAPPED_FILE_INVALID_ARGUMENT;
-    size_t from_end;
-    mapped_file_status status = reserve_record(&batch->private_arena, sizeof(edit_record),
-                                                source, source ? count : 0, &from_end);
+    size_t length = source ? count : 0;
+    mapped_file_status status = reserve_record(&batch->private_arena, sizeof(edit_record), length);
     if (status) return batch->private_status = status;
     batch_arena *arena = batch->private_arena;
+    size_t index = arena->count;
+    size_t from_end = store_bytes(arena, source, length);
     edit_record *items = (void *)(arena + 1);
-    items[arena->count++] = (edit_record){kind, (size_t)at, count, from_end};
+    items[index] = (edit_record){kind, (size_t)at, count, from_end};
+    arena->count = index + 1;
     return MAPPED_FILE_OK;
 }
 
@@ -1962,13 +1988,46 @@ static mapped_file_status check_refresh_alias(const mapped_file *f, const metada
     return same_identity(source, &named) ? MAPPED_FILE_INVALID_ARGUMENT : MAPPED_FILE_OK;
 }
 
+#ifndef _WIN32
+static access_snapshot validated_access(metadata seen, enum access_mode mode)
+{
+    return (access_snapshot){seen, geteuid(), getegid(), mode};
+}
+
+static bool same_permissions(const metadata *a, const metadata *b)
+{
+    return same_identity(a, b) && a->mode == b->mode && a->owner == b->owner && a->group == b->group;
+}
+
+// A retained writable descriptor alone cannot establish current write access.
+// Only an O_RDWR open covers both modes. A later O_RDONLY probe replaces it.
+static bool reuse_access(const mapped_file *f, bool write)
+{
+    const access_snapshot *v = &f->validation;
+    if (v->mode == attributes || (write && v->mode != writable) ||
+        v->user != geteuid() || v->group != getegid()) return false;
+    metadata named = {0};
+    if (inspect_path(f->path, &named) || reserved_file(&named)) return false;
+    return same_permissions(&v->seen, &named) && same_version(&v->seen, &named) &&
+           v->seen.changed_at.tv_sec == named.changed_at.tv_sec &&
+           v->seen.changed_at.tv_nsec == named.changed_at.tv_nsec;
+}
+#endif
+
 static mapped_file_status refresh_locked(mapped_file *f, uint32_t *error)
 {
+#ifndef _WIN32
+    f->validation.mode = attributes;
+#endif
     *error = discard_view(f);
     if (*error) return MAPPED_FILE_IO_ERROR;
     entry candidate = {.file = -1};
     *error = open_native(f->path, readable, &candidate.file, &candidate.baseline);
     if (*error) return native_io_status(*error);
+#ifndef _WIN32
+    // Capture what the open observed, before waiting for the data lock.
+    access_snapshot opened = validated_access(candidate.baseline, readable);
+#endif
     if (reserved_file(&candidate.baseline)) {
         close_native(candidate.file);
         return MAPPED_FILE_INVALID_ARGUMENT;
@@ -1995,6 +2054,9 @@ static mapped_file_status refresh_locked(mapped_file *f, uint32_t *error)
     else {
         if (f->cached.file != -1) close_native(f->cached.file);
         f->cached = candidate;
+#ifndef _WIN32
+        f->validation = opened;
+#endif
         // A same-size external overwrite may share the previous timestamp.
         f->rebuild_stage = true;
         f->write_version = candidate.baseline;
@@ -2272,26 +2334,28 @@ static mapped_file_status plan_edits(mapped_file *file, const batch_arena *batch
     const size_t *order = sorted ? nullptr : ordered_indices(items, count, original, scratch);
     // Sorted conflicts are known already. Out-of-order edits may become
     // disjoint after sorting, so try the linear path once in that order.
-    if (linear || !sorted) {
+    if (linear || order) {
+        // Keep the output cursors local until the entire plan fits. Only
+        // reordered edits can still reveal an overlap during this pass.
+        write_plan output = {.pieces = plan->pieces};
         cursor = 0;
-        for (size_t i = 0; i < count; ++i) {
+        size_t i = 0;
+        for (; i < count; ++i) {
             const edit_record *item = &items[order ? order[i] : i];
-            if (item->at < cursor) {
-                // Overlaps (including insertions inside an erase) need the full sweep.
-                plan->size = plan->count = 0;
-                break;
-            }
-            if (cursor < item->at && !append_piece(plan, cursor, nullptr, item->at - cursor))
+            if (order && item->at < cursor) break;
+            if (cursor < item->at && !append_piece(&output, cursor, nullptr, item->at - cursor))
                 return MAPPED_FILE_INVALID_ARGUMENT;
-            if (item->kind != erase && !append_piece(plan, item->at,
+            if (item->kind != erase && !append_piece(&output, item->at,
                     batch_bytes(batch, item->payload_from_end), item->count))
                 return MAPPED_FILE_INVALID_ARGUMENT;
             cursor = item->at + (item->kind == insert ? 0 : item->count);
-            if (i + 1 == count) {
-                if (cursor < original && !append_piece(plan, cursor, nullptr, original - cursor))
-                    return MAPPED_FILE_INVALID_ARGUMENT;
-                return MAPPED_FILE_OK;
-            }
+        }
+        if (i == count) {
+            if (cursor < original && !append_piece(&output, cursor, nullptr, original - cursor))
+                return MAPPED_FILE_INVALID_ARGUMENT;
+            plan->size = output.size;
+            plan->count = output.count;
+            return MAPPED_FILE_OK;
         }
     }
     // A late conflict discards only the partial output, never the order.
@@ -2904,17 +2968,17 @@ mapped_file_status mapped_file_executor_shutdown(void)
 }
 
 
-// The local gate serializes object changes. Always probe the requested
-// access, even when the retained handle already has that access.
-static void execute(operation *op)
+// Windows must repeat the open to check sharing restrictions.
+static void probe_source(operation *op, bool write)
 {
     mapped_file *f = op->object;
     entry *e = &f->cached;
-    bool write = op->kind != reading;
-    uint32_t error = check_caller();
-    if (error) { fail(op, MAPPED_FILE_GUARD_FAILED, error); return; }
-    error = acquire_signal(op);
-    if (error) { fail(op, MAPPED_FILE_IO_ERROR, error); return; }
+#ifndef _WIN32
+    if (!need_source_upgrade(e, write) && reuse_access(f, write)) return;
+    f->validation.mode = attributes;
+#endif
+    (void)TEST_FAIL("source_probe", 0, 0);
+    uint32_t error;
     intptr_t probe = -1;
     metadata actual = {0};
     error = open_native(f->path, write ? writable : readable, &probe, &actual);
@@ -2951,6 +3015,23 @@ static void execute(operation *op)
         e->file = probe;
         e->writable = write;
     } else close_native(probe);
+#ifndef _WIN32
+    f->validation = validated_access(actual, write ? writable : readable);
+#endif
+}
+
+static void execute(operation *op)
+{
+    mapped_file *f = op->object;
+    entry *e = &f->cached;
+    bool write = op->kind != reading;
+    uint32_t error = check_caller();
+    if (error) { fail(op, MAPPED_FILE_GUARD_FAILED, error); return; }
+    error = acquire_signal(op);
+    if (error) { fail(op, MAPPED_FILE_IO_ERROR, error); return; }
+    probe_source(op, write);
+    if (op->status) return;
+    metadata actual = {0};
     error = data_lock(e->file, true, write);
     if (error) { fail(op, MAPPED_FILE_IO_ERROR, error); return; }
     op->locked = true;
@@ -3043,6 +3124,12 @@ static void finish(operation *op, bool abnormal)
         f->cached.baseline = actual;
         f->write_version = actual;
         f->synchronized_source = actual;
+#ifndef _WIN32
+        // Our own publication changes size and timestamps. Carry forward
+        // access only when the confirmed file still has the same permissions.
+        if (same_permissions(&f->validation.seen, &actual)) f->validation.seen = actual;
+        else f->validation.mode = attributes;
+#endif
         f->rebuild_stage = false;
     }
     uint32_t source_cleanup_error = retire_view(op, keep);
@@ -3092,6 +3179,9 @@ static void finish(operation *op, bool abnormal)
         f->cached.baseline = actual;
         f->state = current_file;
     }
+#ifndef _WIN32
+    if (op->status) f->validation.mode = attributes;
+#endif
     free(op->plan.allocation);
 }
 
