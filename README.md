@@ -357,6 +357,26 @@ The Nomad runner defaults to strict and ASan + UBSan builds. For a line and
 branch report, run `sh tests/coverage.sh build-mfio-coverage`
 with matching Clang and LLVM tools in a fresh directory.
 
+GitHub Actions covers Intel Macs, Linux, Windows and the Android build.
+Run the three macOS ARM64 profiles manually on Apple silicon from the
+repository root. Each profile builds in its own directory.
+
+```sh
+(
+    set -e
+    for sanitizer in none address,undefined thread; do
+        config=Release
+        if [ "$sanitizer" = address,undefined ]; then config=Debug; fi
+        build="build-arm64-$sanitizer"
+        cmake -S . -B "$build" -DCMAKE_C_COMPILER=/usr/bin/clang \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_BUILD_TYPE="$config" \
+            -DMAPPED_FILE_IO_SANITIZER="$sanitizer"
+        cmake --build "$build" --parallel
+        ctest --test-dir "$build" --output-on-failure --no-tests=error
+    done
+)
+```
+
 See [platform validation and test options](tests/FINAL_VALIDATION.md)
 for the compiler matrix, coverage, Android instructions and limitations.
 

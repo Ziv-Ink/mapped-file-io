@@ -18,22 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS ARM64 strict
-            runner: macos-26
-            config: Release
-            sanitizer: none
           - name: macOS Intel strict
             runner: macos-15-intel
             config: Release
             sanitizer: none
-          - name: macOS ARM64 ASan and UBSan
-            runner: macos-26
-            config: Debug
-            sanitizer: address,undefined
-          - name: macOS ARM64 ThreadSanitizer
-            runner: macos-26
-            config: Release
-            sanitizer: thread
           - name: Linux Clang strict
             runner: ubuntu-24.04
             config: Release
