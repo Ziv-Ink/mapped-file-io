@@ -17,7 +17,7 @@ b{font-weight:650}#count{margin:10px 0}button{border:0;background:#16416a;color:
 <small>ANDROID 11 · ROCKCHIP RK3566 · 4 × CORTEX-A55 &nbsp; / &nbsp; NOTE I/O</small>
 <h1>Standard I/O and mapped batches</h1>
 <p>On Android 11, F2FS is the direct path under <code>/data/local/tmp</code>. FUSE is the emulated storage path under <code>/sdcard</code>. Both use the same eMMC device.</p>
-<small>Local build based on 1717605 · mapped_file_io.c SHA-256 prefix 9ae4b49fb7a2</small>
+<small>Tested source e3e82dc · mapped_file_io.c SHA-256 prefix 9ae4b49fb7a2</small>
 <p>Times are medians in milliseconds. The ratio is the median of paired stdio time divided by mapped time.
 <b>Above 1× favors mapped.</b> Wins count faster mapped rounds. Independent medians may differ from the paired ratio.</p>
 <div id="controls"></div><div id="count"></div><section><table>

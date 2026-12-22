@@ -21,7 +21,7 @@ On Android 11, F2FS is the direct path under `/data/local/tmp`. FUSE is the emul
 
 All builds were 64-bit with optimization and LTO. The Android measurements used an ADB shell. The two Android rows measure different access paths on one device, as do the two Linux rows on one PC.
 
-**Tested revision.** This run used a local build based on [1717605](https://github.com/Ziv-Ink/mapped-file-io/commit/1717605f967cc2fcf10da0e78e432d5bb3d3854f) with the access snapshot and edit planning changes. Those changes and the byte-verifying benchmark harness were unpublished at the time of this report. The [library hashes](source.txt) and [benchmark input hashes](inputs.sha256) identify exactly what was measured.
+**Tested revision.** [`e3e82dc`](https://github.com/Ziv-Ink/mapped-file-io/tree/e3e82dc4adaf4db68aafebaeb56b9e55da5bca1e) contains the library and portable benchmark used for this run. The [library hashes](source.txt) and [benchmark input hashes](inputs.sha256) identify exactly what was measured.
 
 To filter the tables, download [the portable comparison](comparison.html) or [the Android Note comparison](android-11-rk3566/comparison.html) using **Download raw file** on GitHub. Open the saved HTML in a browser. Both work offline.
 
