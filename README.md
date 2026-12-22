@@ -1,183 +1,312 @@
 # Mapped file I/O
 
-A 64-bit C library for batched reads, overwrites, inserts and erases on
-POSIX and Windows. Readers can use a file without a backup. Writers stage
-an updated image on disk before changing the source. See
-[Backups and recovery](#backups-and-recovery) for failure handling.
+A C23 library for reading and editing memory-mapped files on 64-bit Linux,
+macOS, Windows and Android.
 
-## Use with CMake
+Queue your reads in one batch and run them on one or more threads.
+You can also batch overwrites, inserts and erases.
 
-Use CMake 3.21 or later with a C23 compiler. With this checkout in
-`mapped-file-io`, add the following after defining your executable.
+**All edits in a batch use the offsets in the original file.** If you
+insert 20 bytes at the beginning and want to change a byte that was at
+offset 100, you still pass 100. The library takes care of moving it.
+
+For reads, you only need the file path. For writes, you also need a
+backup path. **The backup contains the file with your changes applied.**
+The library finishes that copy before it starts changing the original.
+
+[Example](#read-and-edit-a-file) · [API reference](#api-reference) ·
+[Backups and recovery](#backups-and-recovery) · [Implementation](IMPLEMENTATION.md)
+
+## Add it to your project
+
+Compile [mapped_file_io.c](mapped_file_io.c) and include [mapped_file_io.h](mapped_file_io.h).
+If you use CMake 3.21 or later, put this repo in `mapped-file-io` and add
+these lines after you define your executable.
 
 ```cmake
 add_subdirectory(mapped-file-io)
 target_link_libraries(my_app PRIVATE mapped_file_io)
-mapped_file_io_enable_inlining(my_app)
+mapped_file_io_enable_inlining(my_app)  # Optional
 ```
 
-The last line enables link-time optimization for Release and RelWithDebInfo
-when supported. Omit it to keep ordinary separate compilation. With Clang
-outside CMake, use `-O3 -flto` when compiling and linking both files.
-On Windows the CMake target propagates the asynchronous exception flags for
-Clang. MSVC 19.44 uses its latest C mode with a compatibility definition for
-`nullptr`. Native C23 compilers use the language keyword.
+The last line lets the compiler inline calls across the library boundary
+in Release and RelWithDebInfo builds when it supports link-time optimization.
+See [compiler settings](IMPLEMENTATION.md#compiler-settings) if you build without CMake.
 
-## Mapped-file batches
+## Open and close a file
 
-Build [mapped_file_io.c](mapped_file_io.c) for a 64-bit target
-and include [mapped_file_io.h](mapped_file_io.h). Execute
-scopes outside loader callbacks. Keep each object in the copy that opened it.
+- **Read only** — `mapped_file_open(&file, path, nullptr)`. You don't need a backup.
+- **Read and write** — `mapped_file_open(&file, path, "record.bak")`.
+  Here, the library puts `record.bak` in the same directory as the source.
+  You can also give it an absolute path to another directory.
+  Opening the file and reading it leave the backup alone.
+- **Close** — `mapped_file_close(file, false)` keeps the backup.
+  Pass `true` to ask the library to [delete it if it's safe](#backups-and-recovery).
+  Wait for everyone using the file to finish before closing it. Even if
+  cleanup fails, you're done with that handle.
 
-On POSIX, call `mapped_file_executor_set_single_instance()` when the
-process contains one copy. For multiple embedded copies, call
-`mapped_file_executor_set_lock_path(path)` on each with the same absolute
-path to a stable, empty lock file in a private directory. The library
-creates the file if needed. Reserve its name and inode until cooperating
-copies shut down. Windows uses native SEH and runs without configuration.
+If you're going to edit the same file several times, keep it open. The
+first write builds the backup. Later writes can reuse it. Closing and
+reopening the file means building it again on the next write.
 
-For reads, `thread_count` is a positive maximum including the caller.
-The executor uses the smaller of that number and the job count. One
-participant runs all callbacks in submission order. With multiple
-participants, each gets one initial callback and then claims groups of
-up to 64 callbacks using an atomic counter. Smaller batches use smaller
-groups. The caller chooses the participant limit on every platform.
-Additional workers are created on demand and retained
-until shutdown. Choose a practical limit for your system. If the pool
-cannot grow, the batch fails before callbacks run. The caller plans edits
-and coordinates publication.
-For sparse changes covering at least 256 pages or transfers of at least
-16 MiB, it can share disjoint copies with three pool workers. If worker
-startup fails and the pool rolls back cleanly, the caller performs the
-copies. If rollback fails, the write returns `MAPPED_FILE_INVALID_STATE`
-before staging and the executor rejects further operations. Atomic
-overwrites and first-stage rebuilds run on the caller. Quiesce
-callers and call `mapped_file_executor_shutdown()` before unloading a plugin
-with workers. Shutdown joins the workers and resets configuration.
+On POSIX, configure the executor once before you run a batch. The example
+below assumes the process has one copy of the library. If you have several
+plugins that each include it, use a [shared lock file](#threading-and-plugins).
+Windows needs no setup.
 
-Each copy admits one operation at a time. POSIX copies also serialize
-nonempty scopes across unrelated files while using the process-wide
-`SIGBUS` handler. It restores the previous handler before releasing the lock. The library pins the handler image for process lifetime.
-An incompatible existing handler prevents execution. A failed restoration
-requires restarting the host. After fork, exec before using the library.
-Windows uses structured exception handling and `LockFileEx`. POSIX uses
-`flock` for signal coordination and open-file-description locks for the data. The POSIX filesystem must support OFD locks, and other
-writers must cooperate for those locks to serialize file access.
+## Read and edit a file
 
-### Reading and editing
+Save the three C blocks below in order as `example.c`. Run it in a scratch
+directory. It edits `record.txt` and can replace `record.bak`.
 
-The example submits a one-participant read with one retry.
+Create the sample with LF line endings so the offsets match.
+
+```sh
+printf 'id=42\nname=Bob\nactive=0\n' > record.txt
+```
+
+### Read three fields in one batch
+
+Each callback gets a pointer to the start of the file and the file size.
+Here we use the same callback three times, each time with a different
+offset, byte count and output buffer.
 
 ```c
 #include "mapped_file_io.h"
+#include <stdio.h>
+#include <string.h>
 
-static mapped_file_status length(const uint8_t *data, size_t size, size_t *out)
+static mapped_file_status read_field(const uint8_t *data, size_t size,
+                                     size_t offset, size_t count, char *out)
 {
-    (void)data;
-    *out = size;
+    if (offset > size || count > size - offset)
+        return MAPPED_FILE_INVALID_ARGUMENT;
+
+    if (count) memcpy(out, data + offset, count);
+    out[count] = '\0';
     return MAPPED_FILE_OK;
 }
-MAPPED_READ_DEFINE_CALLBACK(length, (size_t *, out));
 
-/* The caller has configured the POSIX executor. */
-mapped_file_status read_length(const char *path, size_t *out)
+MAPPED_READ_DEFINE_CALLBACK(read_field, (size_t, offset), (size_t, count), (char *, out));
+
+static mapped_file_status read_record(mapped_file *file)
+{
+    char id[3], name[4], active[2];
+    mapped_read_batch reads = {0};
+
+    MAPPED_READ_BATCH_ADD_CALLBACK(&reads, read_field,  3, 2, id);
+    MAPPED_READ_BATCH_ADD_CALLBACK(&reads, read_field, 11, 3, name);
+    MAPPED_READ_BATCH_ADD_CALLBACK(&reads, read_field, 22, 1, active);
+
+    mapped_file_status status = mapped_file_execute_read_batch(file, &reads, 0, 1);
+    if (status) return status;
+
+    printf("id=%s name=%s active=%s\n", id, name, active);
+    // The edit below assumes the original sample layout.
+    if (strcmp(id, "42") || strcmp(name, "Bob") || strcmp(active, "0"))
+        return MAPPED_FILE_INVALID_ARGUMENT;
+    return MAPPED_FILE_OK;
+}
+```
+
+The last two arguments are `max_retries` and `thread_count`. Here we
+make one attempt and run all three callbacks on the calling thread.
+For these tiny fields, there's little work to split between threads.
+
+Why check just the result of `execute`? If any add or reserve fails, the
+batch remembers the first error. Executing it returns that error without
+running any of the jobs. You can also check each call as you go.
+
+### Change the name and the flag in one batch
+
+`Bob` starts at byte 11. The `0` in `active=0` is at byte 22.
+Replacing three bytes with five shifts the flag by two bytes. Its offset
+in this batch is still **22**.
+
+```c
+static mapped_file_status update_record(mapped_file *file)
+{
+    mapped_edit_batch edits = {0};
+
+    mapped_edit_batch_add_erase(&edits, 11, 3);
+    mapped_edit_batch_add_insert(&edits, 11, "Alice", 5);
+    mapped_edit_batch_add_overwrite(&edits, 22, "1", 1);
+
+    return mapped_file_execute_edit_batch(file, &edits);
+}
+```
+
+An erase removes only bytes from the original file. It can't remove the
+`Alice` we just queued. If you insert several things at the same offset,
+they appear in the order you added them. If overwrites overlap, the last
+one wins for each byte that survives.
+
+### Run it
+
+```c
+int main(void)
 {
     mapped_file *file = nullptr;
-    mapped_read_batch batch = {0};
-    size_t result = 0;
-    mapped_file_status status = mapped_file_open(&file, path, nullptr);
-    if (!status) status = MAPPED_READ_BATCH_ADD_CALLBACK(&batch, length, &result);
-    if (!status) status = mapped_file_execute_read_batch(file, &batch, 1, 1);
-    mapped_read_batch_free(&batch);
-    mapped_file_status close_status = mapped_file_close(file, false);
-    if (!status) status = close_status;
-    if (!status) *out = result;
-    return status;
+    mapped_file_status status = mapped_file_executor_set_single_instance();
+    if (status) return status;
+
+    status = mapped_file_open(&file, "record.txt", "record.bak");
+    if (!status) {
+        status = read_record(file);
+        if (!status) status = update_record(file);
+
+        mapped_file_status closed = mapped_file_close(file, false);
+        if (!status) status = closed;
+    }
+
+    mapped_file_status stopped = mapped_file_executor_shutdown();
+    return status ? status : stopped;
 }
 ```
 
-A batch copies argument records and edit payloads and owns its storage.
-Keep pointer targets alive through execution and pass the batch by address.
-The size functions report successfully queued records. The first failed add or reserve
-latches its status, including `MAPPED_FILE_OUT_OF_MEMORY`. Execution runs no
-jobs on a latched error. Every execution clears queued work and errors,
-including on failure.
+For example, with Clang on macOS or Linux, set `lib` to the checkout path.
 
-Use `{0}` to release storage automatically at execution. Use
-`{.reuse = true}` to keep capacity for the next batch. Rebuild callers
-with the updated header because both public batch structures gained a field.
+```sh
+lib=/path/to/mapped-file-io
+clang -std=gnu23 -O2 -I"$lib" example.c "$lib/mapped_file_io.c" -pthread -ldl -o example
+./example
+cat record.txt
+cmp record.txt record.bak
+```
 
-| Action | `{0}` | `{.reuse = true}` |
+The program prints `id=42 name=Bob active=0`. After the write, both
+`record.txt` and `record.bak` contain the following text.
+
+```text
+id=42
+name=Alice
+active=1
+```
+
+The flag is now at byte 24. **The next batch uses the new offsets.**
+Recreate the original sample before running this example again.
+
+## Reuse a batch or reserve space
+
+Start with `{0}` if you're going to run a batch once. If you're reading
+records in a loop, set `.reuse = true` and declare the batch outside the
+loop. You can add the next set of jobs as soon as execution returns.
+
+| Operation | `{0}` | `{.reuse = true}` |
 | --- | --- | --- |
-| Execute | Releases storage | Keeps capacity after all workers and retries finish |
-| Clear | Discards pending work and errors, keeps capacity | Same |
-| Free | Releases storage and resets the batch | Same, including resetting `reuse` to false |
+| Execute, even on failure | Clears jobs and errors, releases memory | Clears jobs and errors, keeps memory |
+| Clear | Drops jobs and errors, keeps memory | Same |
+| Free | Releases memory and resets the batch | Same, including resetting `reuse` to `false` |
 
-Free reusable batches once at the end of their lifetime, including on error
-paths. Also free a one-shot batch if you stop before execution. Closing a file
-or shutting down the executor does not free caller-owned batches.
+Both kinds of batch grow automatically. Reserve space if you already
+know how many jobs you're adding. The counts are **additional** to
+whatever you've already queued.
 
-This example reads the current length using the callback above, then appends
-a block at that offset. Both batches grow automatically. No clear is needed
-between rounds.
+- For reads, count the bytes in the callback arguments. The size of
+  the file and the output buffers don't count. For a typed callback named
+  `read_field`, the macro defines `mapped_read_args_read_field`. Use
+  `sizeof` on that type to get the argument size for one job. A callback
+  with no extra arguments needs zero argument bytes.
+- For edits, add up the bytes you're inserting and overwriting. Erases
+  take no payload. The example above needs three edits and six bytes,
+  so you could call `mapped_edit_batch_reserve(&edits, 3, 6)` before
+  the first add.
+
+Here's how to read a two-byte ID from each of several fixed-size records
+in groups of up to 64. This example uses `read_field` from above. Each
+record is 24 bytes, with the ID at offset 3. The caller provides one
+three-byte output buffer per record.
 
 ```c
-mapped_file_status append_blocks(mapped_file *file, const uint8_t *blocks,
-                                 size_t count, size_t width)
+mapped_file_status read_ids(mapped_file *file, size_t count, char ids[][3])
 {
+    if (count > SIZE_MAX / 24) return MAPPED_FILE_INVALID_ARGUMENT;
     mapped_read_batch reads = {.reuse = true};
-    mapped_edit_batch edits = {.reuse = true};
-    mapped_file_status status = MAPPED_FILE_OK;
-    for (size_t i = 0; i < count && !status; ++i) {
-        size_t size = 0;
-        status = MAPPED_READ_BATCH_ADD_CALLBACK(&reads, length, &size);
-        if (!status) status = mapped_file_execute_read_batch(file, &reads, 1, 1);
-        if (!status) status = mapped_edit_batch_add_insert(&edits, size, blocks + i * width, width);
-        if (!status) status = mapped_file_execute_edit_batch(file, &edits);
+    mapped_file_status status = mapped_read_batch_reserve(
+        &reads, 64, 64 * sizeof(mapped_read_args_read_field));
+
+    for (size_t first = 0; first < count && !status; ) {
+        size_t n = count - first;
+        if (n > 64) n = 64;
+        for (size_t i = first; i < first + n; ++i)
+            MAPPED_READ_BATCH_ADD_CALLBACK(&reads, read_field, 24 * i + 3, 2, ids[i]);
+
+        status = mapped_file_execute_read_batch(file, &reads, 0, 1);
+        first += n;
     }
     mapped_read_batch_free(&reads);
-    mapped_edit_batch_free(&edits);
     return status;
 }
 ```
 
-Every read callback returns `mapped_file_status`. Its first two parameters
-are `const uint8_t *` and `size_t`, in that order. Choose any parameter names.
-The executor supplies the same read-only view and byte count to every job
-in that scope. An empty file supplies `nullptr` and zero. List up to 16 extra typed
-arguments in `MAPPED_READ_DEFINE_CALLBACK`. The two supplied parameters are separate.
-The executor reserves guard, backup and write failures. Returning any of
-these from a callback produces `MAPPED_FILE_INVALID_ARGUMENT`.
+Free a reusable batch when you're done with it. Also free a one-shot
+batch if you stop before executing it. Closing a file doesn't free your
+batches. Pass batches by address, don't copy them, and leave them alone
+while they're running.
 
-If you know the workload, call
-`mapped_read_batch_reserve(&batch, additional_jobs, total_argument_bytes)`.
-Count only the argument records for the new callbacks. The library packs
-them back to back. A callback with no extra arguments contributes zero
-bytes. For a typed callback such as `length`, use the size of the generated
-record, `sizeof(mapped_read_args_length)`. For raw callbacks, sum the
-`arg_bytes` values. Do not include the file bytes you plan to read.
+## API reference
 
-```c
-mapped_read_batch batch = {.reuse = true};
-mapped_file_status status = mapped_read_batch_reserve(
-    &batch, 64, 64 * sizeof(mapped_read_args_length));
-```
+See [mapped_file_io.h](mapped_file_io.h) for the exact C declarations.
+Functions return `mapped_file_status` unless the table says otherwise.
+`MAPPED_FILE_OK` is zero.
 
-Reservation is optional. It preserves queued jobs and submits no new work.
-The library adds space for its header and job metadata, then rounds the
-allocation once. If the jobs or arguments need more space, the batch grows
-automatically.
+### Files and executor
 
-#### Raw callback arguments
+| Call | What it does |
+| --- | --- |
+| `mapped_file_open(&file, path, backup_path)` | Opens an existing file and copies the paths. Pass `nullptr` for read-only access. |
+| `mapped_file_refresh(file)` | Accepts the file currently at the source path after you've checked it. Recalculate your offsets. A read-only handle stays read-only. |
+| `mapped_file_close(file, delete_backup)` | Closes the handle. Pass `false` to keep the backup. |
+| `mapped_file_executor_set_single_instance()` | Use this when the process has one copy of the library. |
+| `mapped_file_executor_set_lock_path(path)` | Gives multiple copies of the library a common lock file on POSIX. |
+| `mapped_file_executor_shutdown()` | Joins the workers and resets the configuration. Wait for all calls to finish first. |
 
-`mapped_read_batch_add_raw` copies the supplied bytes. Pointers within the
-record still refer to caller-owned objects that must live through execution.
-Pass `nullptr, 0` for a callback with no arguments.
+### Reads
 
-**Raw callbacks can receive unaligned bytes.** If you previously cast the
-argument pointer to a struct or scalar pointer, use `memcpy` into a local
-object before accessing its fields. The generated typed adapters already
-do this. A callback reading individual bytes can access them directly.
+| Call | What it does |
+| --- | --- |
+| `MAPPED_READ_DEFINE_CALLBACK(fn, (type, name), ...)` | Defines the typed adapter at file scope. List only the extra arguments, up to 16. |
+| `MAPPED_READ_BATCH_ADD_CALLBACK(&reads, fn, ...)` | Queues the callback and copies its arguments. Each expression is evaluated once. |
+| `mapped_read_batch_add_raw(&reads, fn, args, arg_bytes)` | Copies a block of argument bytes. Use `nullptr, 0` for no arguments. |
+| `mapped_read_batch_reserve(&reads, jobs, arg_bytes)` | Reserves space without queuing callbacks. For raw callbacks, sum the argument sizes without padding between records. |
+| `mapped_read_batch_size(&reads)` | Returns the number of successfully queued callbacks as `size_t`. |
+| `mapped_read_batch_clear(&reads)` | Discards pending reads and errors. Returns `void`. |
+| `mapped_read_batch_free(&reads)` | Releases the allocation and resets the batch. Returns `void`. |
+| `mapped_file_execute_read_batch(file, &reads, max_retries, thread_count)` | Runs the callbacks and waits for them to finish. Use `0, 1` for one attempt on the calling thread. |
+
+### Edits
+
+| Call | What it does |
+| --- | --- |
+| `mapped_edit_batch_add_overwrite(&edits, offset, source, count)` | Replaces `count` original bytes without changing the file size. |
+| `mapped_edit_batch_add_insert(&edits, offset, source, count)` | Inserts bytes before the original byte at `offset`. Use the original file size to append. |
+| `mapped_edit_batch_add_erase(&edits, offset, count)` | Removes `count` original bytes starting at `offset`. |
+| `mapped_edit_batch_reserve(&edits, edits_to_add, payload_bytes)` | Reserves space without adding edits. |
+| `mapped_edit_batch_size(&edits)` | Returns the number of successfully queued edits as `size_t`. Zero-length edits don't count. |
+| `mapped_edit_batch_clear(&edits)` | Discards pending edits and errors. Returns `void`. |
+| `mapped_edit_batch_free(&edits)` | Releases the allocation and resets the batch. Returns `void`. |
+| `mapped_file_execute_edit_batch(file, &edits)` | Checks the edits against the original file and applies them in one batch. |
+| `mapped_file_execute_atomic_overwrite(file, offset, source, count)` | Writes a small patch immediately. The patch must fit inside one supported, naturally aligned 4- or 8-byte word entirely within the file. |
+
+Offsets start at zero. Inserts and overwrites copy your bytes when you
+queue them. You can reuse the input buffer right away. The atomic call
+preserves the other bytes in the word. It makes two separate atomic
+stores, one to the backup and then one to the source.
+
+### Callback arguments and retries
+
+A typed callback returns `mapped_file_status`. Its first two parameters
+are `const uint8_t *data` and `size_t size`. For an empty file you get
+`nullptr` and `0`. You choose the remaining
+parameters. For example, the output buffer passed to `read_field` needs
+room for `count` bytes and a terminating zero.
+
+The batch copies the arguments you pass in. If you pass a pointer, you
+still own what it points to. Keep that memory alive until execution
+returns. The mapped pointer `data` is valid only inside the callback.
+
+For raw callbacks, `args` can be unaligned. **Use `memcpy` before accessing
+it as a struct or scalar.** The typed macros already do this for you.
 
 ```c
 typedef struct { size_t *out; } length_args;
@@ -192,157 +321,105 @@ static mapped_file_status raw_length(const uint8_t *data, size_t size,
     return MAPPED_FILE_OK;
 }
 
-mapped_file_status queue_length(mapped_read_batch *batch, size_t *out)
+mapped_file_status queue_length(mapped_read_batch *reads, size_t *out)
 {
     length_args args = {.out = out};
-    return mapped_read_batch_add_raw(batch, raw_length, &args, sizeof args);
+    return mapped_read_batch_add_raw(reads, raw_length, &args, sizeof args);
 }
 ```
 
-#### Read execution
+If a mapped access faults or the same file changes during a read, the
+library can retry the **whole batch**. A `max_retries` of 1 allows two
+attempts. A callback returning an error stops the read without a retry.
+Only the library can report guard, backup and write failures. Returning
+one of those statuses from a callback gives `MAPPED_FILE_INVALID_ARGUMENT`.
 
-Keep the same `mapped_file` object across reads to reuse its mapping.
-Before callbacks, the library accepts current size and modification time
-for the same file and remaps when they change. It checks the open handle
-and the named path both before and after the read. Windows keeps an idle view
-when the filesystem can notify the library before a conflicting open.
+A fault can stop a callback before it reaches its cleanup code. Allocate
+what you need before execution and clean up afterward. Write each result
+from scratch on every attempt. Only use the results if the batch succeeds.
+If you enable retries, make sure it's safe to repeat any side effects.
 
-With one participant jobs run in submission order. With several participants
-callbacks can run concurrently. A fault can abandon a callback immediately.
-Keep cleanup outside callbacks, keep mapped pointers within their callback,
-and avoid holding locks across mapped accesses, waiting on another job or
-entering another mapped scope. Reset tentative outputs at the beginning of
-each invocation and discard them if the read fails. Callback side effects
-must be safe to repeat if retries are enabled.
+## Backups and recovery
 
-`mapped_file_execute_read_batch(file, &batch, max_retries, thread_count)` can replay the whole batch after
-a genuine mapped fault or a detected same-file metadata change. The library
-stops assigning jobs when it detects the fault, waits for active jobs to
-leave, retires the old mapping and revalidates the file before retrying.
-Zero means one attempt. A callback status, replacement, guard failure,
-or cleanup failure ends the call. Reads never access the backup path.
+**If you need the old version, save it separately.** After a successful
+write, the backup and the source both contain the new version. The first
+nonempty write can replace an existing backup. Move any backup you want
+to keep before that write.
 
-For an edit, initialize `mapped_edit_batch batch = {0}` and append with
-`mapped_edit_batch_add_insert`, `mapped_edit_batch_add_erase` or
-`mapped_edit_batch_add_overwrite`. Submit with
-`mapped_file_execute_edit_batch(file, &batch)`. All offsets refer to the
-original bytes. Inserts at the same offset keep submission order. Erases
-affect original bytes only. Later overwrites win on surviving bytes.
+Give each file its own backup path. Keep the directory and name stable
+while the file is open. Use a new path or a regular file with one link.
+Don't use the source, the executor lock file, a symlink or a directory.
+Replacing an existing backup needs room for both copies.
 
-If you know the workload, call
-`mapped_edit_batch_reserve(&batch, additional_edits, additional_payload_bytes)`
-before adding jobs. Include the bytes of overwrites and inserts. Erases
-only need an edit record. The reservation is optional and does not submit
-edits. Further adds still grow the batch automatically. A failed reservation
-latches its error until execution, clear or free.
+`mapped_file_close(file, true)` only deletes a backup this handle owns
+and can verify against the last confirmed write. If the source changes
+or you call `mapped_file_refresh`, another write has to succeed before
+the backup can be deleted. A failed write that started building the backup
+leaves it in place. Always check the close result.
 
-```c
-mapped_edit_batch batch = {0};
-mapped_file_status status = mapped_edit_batch_reserve(&batch, 3, 64);
-if (!status) status = mapped_edit_batch_add_overwrite(&batch, 128, first, 32);
-if (!status) status = mapped_edit_batch_add_insert(&batch, 512, second, 32);
-if (!status) status = mapped_edit_batch_add_erase(&batch, 800, 16);
-if (!status) status = mapped_file_execute_edit_batch(file, &batch);
-mapped_edit_batch_free(&batch);
-```
+If another program edits the file, inspect it and call `mapped_file_refresh`
+before writing again. Recalculate offsets even if a read succeeded.
+An external edit can leave both the size and timestamp unchanged.
+After a refresh, the next write rebuilds the backup even in that case.
 
-The planner checks bounds and edit order together. Sorted, disjoint
-overwrites need just one output piece per edit. Mixed batches that can
-be processed in order also reserve room for shifted original bytes.
-For unordered edits, the planner sorts submission indices once. It uses
-stable insertion sort below 64 edits and stable radix sort from 64 onward.
-If edits overlap, the planner reuses that order and tracks the newest
-active overwrite by its submission index.
-Each file can retain up to 1 MiB of planning scratch until close. Larger
-temporary allocations are released at the end of the edit.
+### What to do when a call fails
 
-Both edit entry points lock and validate the source and stage the new image
-in the backup. When the backup already represents the accepted source,
-the library writes only the changed ranges. It copies adjacent changes into
-the source together. It issues one encompassing dirty-page flush per
-mapping when bytes changed, then syncs that file's descriptor. Backup
-confirmation precedes all source changes. Growth precedes publication and
-shrinkage follows it. Truncate-only edits can sync without a dirty-page
-flush. Writes have no changed-area heap buffer and never replay.
+If a write fails while building the backup or updating the source, call
+`mapped_file_close(file, false)` and inspect both files. If the write
+stopped before the library confirmed the backup, it may contain only part
+of the new data. Once confirmed, the backup holds the intended result
+even if updating the source fails. **Don't blindly
+retry a write.** An insert could happen twice.
 
-`mapped_file_execute_atomic_overwrite(file, offset, data, size)` stages
-the containing word with one native atomic store in the backup. It confirms
-the backup, then publishes the same word with one native atomic store.
-The patch must fit a supported, naturally aligned 4- or 8-byte word wholly
-inside the file. The store preserves neighboring bytes. Evaluate `errno`
-or `GetLastError()` immediately after a native failure.
+| Status | What to do |
+| --- | --- |
+| `MAPPED_FILE_CHANGED` | Check what changed. Refresh and rebuild the edit batch using the current file. |
+| `MAPPED_FILE_REPLACED` | The path no longer identifies the open file. Check the replacement before refreshing or reopening. |
+| `MAPPED_FILE_BACKUP_FAILED` | Check the backup path, permissions and free space. If staging began, close and inspect both files before reopening. |
+| `MAPPED_FILE_BACKUP_CLEANUP_FAILED` | Check the backup and any `.mfio-*.tmp` file beside it. If close returned this error, the handle is already gone. |
+| `MAPPED_FILE_PARTIAL_WRITE` | Some changes reached the source and some remain. Keep the backup and inspect both files. |
+| `MAPPED_FILE_WRITE_UNCONFIRMED` | The library couldn't confirm what reached the source. Inspect both files before deciding which to keep. |
+| `MAPPED_FILE_WRITE_COMMITTED_GUARD_FAILED` | The write succeeded but cleanup failed. Don't repeat the write. Keep the backup and check the [guard failure notes](IMPLEMENTATION.md#fault-handling). |
+| `MAPPED_FILE_FAULT` | A mapped access failed. Discard read results and check the file before retrying. |
+| `MAPPED_FILE_GUARD_FAILED` | Check the executor setup and signal handler. Restart the host if restoring the handler failed. |
+| `MAPPED_FILE_INVALID_STATE` | Check the executor setup, handle mode and previous errors. A read-only handle needs reopening with a backup path to allow edits. |
+| `MAPPED_FILE_INVALID_ARGUMENT` | Check paths, offsets, lengths, callback arguments and thread count. |
+| `MAPPED_FILE_NESTED` | Move the nested library call outside the callback. |
+| `MAPPED_FILE_UNSUPPORTED` | Check platform support for the requested operation, including the atomic word size. |
+| `MAPPED_FILE_OUT_OF_MEMORY` | Check the requested capacity and batch size. Clear or free a failed batch before adding more work. |
+| `MAPPED_FILE_IO_ERROR` | For a native failure, read `errno` or `GetLastError()` immediately, before cleanup changes it. |
 
-### Backups and recovery
+Writes never retry automatically. There is no persistent commit marker
+or guarantee against power loss. See [how the backup is written](IMPLEMENTATION.md#writing-the-backup-and-source)
+for the order of operations and what an interruption can leave behind.
 
-Pass `nullptr` as the backup path to open a read-only handle. Nonempty
-edit batches and nonzero atomic overwrites return `MAPPED_FILE_INVALID_STATE`
-on this handle. Refresh keeps it read-only. Closing it with `delete_backup`
-set to true leaves existing files alone.
+## Threading and plugins
 
-For writes, pass a nonempty backup path to `mapped_file_open`. A relative backup
-path resolves beside the source. Open takes the source descriptor and
-metadata. Reads map the source on demand. Open, reads, empty batches
-and zero-byte atomic overwrites leave the backup path untouched.
+`thread_count` includes the calling thread and must be at least 1. With
+one thread, callbacks run in submission order. With more threads they
+can run concurrently, so give each job its own output or coordinate access
+outside the callbacks. Only one operation at a time runs per library copy.
 
-The first valid nonempty write creates a fresh backup at that path. Move
-a previous backup first if you need to keep it after the write. When a
-regular file with one link already exists there, the executor builds and
-flushes a new image in the same directory before replacing it. The previous
-image survives a failed build or rename. This replacement needs space for
-both images. A process killed before replacement can leave a temporary
-`.mfio-*.tmp` file. The source is only modified after backup confirmation.
-Further writes to the same source reuse the stage in place.
-Source and executor guard aliases, symlinks,
-directories and other nonregular paths are rejected. Reserve the backup
-name and its parent directory for the session. POSIX file locks protect
-against cooperating writers and do not prevent unrelated processes from
-renaming files in that directory.
+Inside a callback, don't enter the executor, wait for another job or hold
+locks across mapped accesses. Don't change signal masks or cancellation
+state, exit the thread or jump out of the callback.
 
-`mapped_file_close(file, false)` keeps the backup. The backup is the
-post-edit image. `mapped_file_close(file, true)` deletes a healthy owned
-backup after verifying the backup name and checking the source identity,
-size and modification time against the last confirmed write. A detected
-source change or an explicit refresh prevents deletion until another write
-is confirmed. This also protects a refreshed source whose size and timestamp
-match the old version. A refused deletion preserves the backup and returns
-`MAPPED_FILE_BACKUP_CLEANUP_FAILED`.
+If several plugins each link their own copy of the library on POSIX, call
+`mapped_file_executor_set_lock_path(path)` in each copy with the same
+absolute path to an empty file in a private directory. The library creates
+it if needed. Don't rename, replace or remove it until all copies shut down.
+Keep each handle and batch in the library copy that created it.
 
-A failed write that started staging leaves its backup in place even on
-delete-close. If staging fails and cleanup also fails, the write reports
-the original error. Close reports `MAPPED_FILE_BACKUP_CLEANUP_FAILED` for
-the cleanup error with either value of `delete_backup`. Check for a
-remaining `.mfio-*.tmp` sibling. Close consumes the object even on error.
+Don't call the executor from loader callbacks. Before unloading a plugin,
+wait for its calls to finish and call `mapped_file_executor_shutdown()`.
+Shut down before changing executor modes or lock paths. After `fork()`,
+call `exec()` before using the library in the child.
 
-A write rejected with `MAPPED_FILE_CHANGED` leaves the object usable for
-reading. Refresh explicitly and recompute offsets before writing. A
-successful read can accept new source metadata for reading only.
-An explicit refresh accepts the current source for writing. It rejects a
-source name that resolves to the owned backup while the backup has its
-own name. If a healthy backup was moved to the source name, refresh releases
-its old staging handle so the next write can create a separate backup.
-After a successful refresh, the next nonempty write rebuilds
-the healthy backup even when the identity, size and timestamp match. This
-covers an external overwrite within a single timestamp. Explicitly refresh
-after an external edit. Metadata checks alone cannot detect every mutation.
+POSIX filesystems must support open-file-description locks. Other writers
+have to cooperate with those locks. See [locking and mapping lifetime](IMPLEMENTATION.md#locking-and-mapping-lifetime)
+for the platform differences.
 
-`MAPPED_FILE_WRITE_COMMITTED_GUARD_FAILED` means the source write was
-confirmed and cleanup of a view, data lock or signal guard failed. Inspect
-the files and preserve the staged image. If SIGBUS handler restoration
-fails, this executor rejects further scopes and cooperating copies can
-block on its lock until the host restarts.
-
-After a staging or publication failure, close the object and inspect both
-files. `MAPPED_FILE_PARTIAL_WRITE` reports completed source work with
-more remaining. `MAPPED_FILE_WRITE_UNCONFIRMED` reports an uncertain
-source mutation or confirmation. Once the backup was confirmed, it holds
-the forward image intended for the source. An interruption before
-confirmation can leave an incomplete backup. Keep or move the backup
-until you have verified it and selected the version to recover. Reopen
-after recovery. Process interruption tests cover the observed bytes and
-system-call ordering. The library provides no power-loss guarantee or
-persistent commit marker.
-
-### Testing
+## Testing
 
 ```sh
 cmake -S . -B build-mfio -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang
@@ -353,13 +430,17 @@ ctest --test-dir build-mfio --output-on-failure
 Standalone test builds treat warnings as errors by default. Use separate
 build directories with `-DMAPPED_FILE_IO_SANITIZER=address,undefined` or
 `-DMAPPED_FILE_IO_SANITIZER=thread`. Run ThreadSanitizer on macOS and Linux.
-The Nomad runner defaults to strict and ASan + UBSan builds. For a line and
+The Nomad test script defaults to strict and ASan + UBSan builds. For a line and
 branch report, run `sh tests/coverage.sh build-mfio-coverage`
 with matching Clang and LLVM tools in a fresh directory.
 
 GitHub Actions covers Intel Macs, Linux, Windows and the Android build.
-Run the three macOS ARM64 profiles manually on Apple silicon from the
-repository root. Each profile builds in its own directory.
+
+<details>
+<summary>Run all three macOS ARM64 profiles locally</summary>
+
+Run this from the repository root on Apple silicon. Each profile builds
+in its own directory.
 
 ```sh
 (
@@ -377,8 +458,12 @@ repository root. Each profile builds in its own directory.
 )
 ```
 
+</details>
+
 See [platform validation and test options](tests/FINAL_VALIDATION.md)
 for the compiler matrix, coverage, Android instructions and limitations.
+
+## Benchmarks
 
 The [portable benchmark](benchmarks/README.md) compares standard buffered
 I/O and mapped batches with automatic growth, reservation and reuse. It
