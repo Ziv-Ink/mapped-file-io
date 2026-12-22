@@ -465,6 +465,11 @@ for the compiler matrix, coverage, Android instructions and limitations.
 
 ## Benchmarks
 
+[See the timings by OS, CPU and filesystem](benchmarks/results/README.md).
+The tables separate flush time and compare keeping a file open with
+reopening it for every request. Android 11 results cover both the direct
+F2FS path and the FUSE path on the same RK3566 device.
+
 The [portable benchmark](benchmarks/README.md) compares standard buffered
 I/O and mapped batches with automatic growth, reservation and reuse. It
 reports explicit synchronization separately and checks each result.

@@ -1,0 +1,11 @@
+source,policy,method,rounds,total_us
+F2FS,single,packed,12,4354.583
+F2FS,single,stdio,12,18414.522
+F2FS,dual,packed_dual,12,8704.939
+F2FS,dual,mapped,12,10625.418
+F2FS,dual,stdio_dual,12,38567.962
+FUSE,single,packed,12,5209.167
+FUSE,single,stdio,12,14306.106
+FUSE,dual,packed_dual,12,10162.397
+FUSE,dual,mapped,12,11720.043
+FUSE,dual,stdio_dual,12,29809.357

@@ -18,7 +18,7 @@ td:nth-child(-n+2),th:nth-child(-n+2){text-align:left}tr:hover{background:#f3f7f
 <p>Times are medians in microseconds per request. A ratio above 1× favors mapped I/O. Each ratio is the median of paired rounds. Wins count rounds where the mapped batch finished first.</p>
 <form></form><p id="count"></p>
 <section><table><thead><tr><th>Platform</th><th>Workload</th><th>Records</th><th>Threads</th><th>Handle</th><th>Batch</th><th>stdio µs</th><th>Mapped µs</th><th>Ratio</th><th>Wins</th><th>Submit µs</th><th>Plan µs</th><th>stdio flush µs</th><th>Mapped flush µs</th></tr></thead><tbody></tbody></table></section>
-<footer>Private and shared refer to the Nomad. Stdio uses one thread. Dual stdio updates two files independently and applies to writes only. Outside flush excludes explicit synchronization. A mixed record submits two edits. Large is one 20 MiB overwrite. Reuse keeps batch capacity across requests. The handle choice is independent.</footer>
+<footer>On the Android 11 RK3566 system, F2FS is the direct path and FUSE is the emulated storage path. Stdio uses one thread. Dual stdio updates two files independently and applies to writes only. Outside flush excludes explicit synchronization. A mixed record submits two edits. Large is one 20 MiB overwrite. Reuse keeps batch capacity across requests. The handle choice is independent.</footer>
 </main>
 <script>
 const data=/*DATA*/;

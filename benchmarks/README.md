@@ -1,5 +1,7 @@
 # Portable batch comparison
 
+[Measured results by OS, CPU and filesystem](results/README.md) · [Summary CSV](results/summary.csv)
+
 Run from the library repository. Use a new empty directory on the volume to
 measure. The harness creates exclusive `trial-*` files, checks them and
 removes them after each group. Pass an absolute path to a separate empty
@@ -10,18 +12,20 @@ work=$(mktemp -d)
 python3 benchmarks/prepare.py . "$work"
 cd "$work"
 clang -std=gnu23 -O3 -flto -Wall -Wextra -Werror -pthread bench.c -o trial
-./trial . > port-mac.csv
+./trial . > port-macos-26.6.1-apple-m5-apfs.csv
 ```
 
 On Linux use GCC 15 and link with `-ldl` after `bench.c`. On Windows run
 `windows.cmd` in the prepared directory with Visual Studio Build Tools,
 LLVM and lld installed. It writes `timings.csv`. On Android compile with
-the NDK arm64 API 30 Clang driver and `-ldl`. Run the executable from private
-storage with the current directory set to each empty test directory in
-turn. The Nomad measurements use `/data/local/tmp` and `/sdcard`.
+the NDK arm64 API 30 Clang driver and `-ldl`. Run the executable from
+`/data/local/tmp` with the current directory set to each empty test
+directory in turn. On the Android 11 RK3566 system, `/data/local/tmp`
+uses F2FS and `/sdcard` goes through FUSE.
 
-Collect the CSVs as `port-mac.csv`, `port-linux.csv`, `port-windows.csv`,
-`port-private.csv` and `port-shared.csv`. From the repository root run
+Name each CSV `port-<system>.csv` using the OS version, CPU and storage
+path, for example `port-android-11-rk3566-f2fs.csv` and
+`port-android-11-rk3566-fuse.csv`. From the repository root run
 `python3 benchmarks/analyze.py RESULTS_DIRECTORY`
 with Python 3.9 or later. It accepts a subset of platforms, checks every
 expected method, round, slot and timing interval in each file, and writes
